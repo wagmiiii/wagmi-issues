@@ -114,9 +114,9 @@ if (process.env.DATABASE_URL) {
       `);
       await pool.query('ALTER TABLE reservations ALTER COLUMN device_id DROP NOT NULL');
 
-      // Owner bulk allocations can place several groups under one handle. The
-      // public booking endpoint still limits contributors to one reservation,
-      // so drop the old username uniqueness indexes that would reject those rows.
+      // Contributors may hold one reservation per organization (up to five),
+      // and owner bulk allocations can place several groups under one handle.
+      // Drop legacy username uniqueness indexes that would reject those rows.
       await pool.query('DROP INDEX IF EXISTS idx_res_user_lower');
       await pool.query('DROP INDEX IF EXISTS idx_reservations_username_lower');
 
@@ -244,20 +244,27 @@ if (process.env.DATABASE_URL) {
         const usr = await pool.query(
           `SELECT r.*, g.group_name, g.repo, g.issues_json
            FROM reservations r JOIN groups g ON r.group_id = g.id
-           WHERE LOWER(r.username) = LOWER($1)`,
+           WHERE LOWER(r.username) = LOWER($1)
+           ORDER BY r.created_at DESC`,
           [username]
         );
         if (usr.rows.length > 0) {
-          const r = usr.rows[0];
-          return { has_booked: true, reason: 'username_limit', reservation: {
+          const reservations = usr.rows.map(r => ({
             group_id: r.group_id, group_name: r.group_name, username: r.username,
-            repo: r.repo, issues: JSON.parse(r.issues_json), created_at: r.created_at,
+            repo: r.repo, org: orgOfRepo(r.repo), issues: JSON.parse(r.issues_json),
+            created_at: r.created_at,
             is_assigned: assigned.has(r.username.toLowerCase())
-          }};
+          }));
+          return {
+            has_booked: true,
+            reservation: reservations[0],
+            reservations,
+            reserved_orgs: [...new Set(reservations.map(r => r.org))]
+          };
         }
       }
 
-      return { has_booked: false, reservation: null };
+      return { has_booked: false, reservation: null, reservations: [], reserved_orgs: [] };
     },
 
     async book(groupId, username, deviceId, nowIso) {
@@ -265,12 +272,12 @@ if (process.env.DATABASE_URL) {
       try {
         await client.query('BEGIN');
 
-        // Check user
-        const userCheck = await client.query('SELECT * FROM reservations WHERE LOWER(username) = LOWER($1)', [username]);
-        if (userCheck.rows.length > 0) {
-          await client.query('ROLLBACK');
-          return { error: `Contributor "${username}" has already reserved group "${userCheck.rows[0].group_id}". 1 booking allowed.` };
-        }
+        // Serialize bookings for the same GitHub handle so two concurrent
+        // requests cannot both slip past the per-organization limit.
+        await client.query(
+          'SELECT pg_advisory_xact_lock(hashtext(LOWER($1))::bigint)',
+          [username]
+        );
 
         // Check group
         const grpCheck = await client.query('SELECT * FROM groups WHERE id = $1 FOR UPDATE', [groupId]);
@@ -281,6 +288,20 @@ if (process.env.DATABASE_URL) {
         if (grpCheck.rows[0].booked_by !== null) {
           await client.query('ROLLBACK');
           return { error: `Group already claimed by @${grpCheck.rows[0].booked_by}. Choose another group.` };
+        }
+
+        const org = orgOfRepo(grpCheck.rows[0].repo);
+        const orgCheck = await client.query(
+          `SELECT r.group_id, g.repo
+           FROM reservations r JOIN groups g ON r.group_id = g.id
+           WHERE LOWER(r.username) = LOWER($1)
+             AND LOWER(split_part(g.repo, '/', 1)) = $2
+           LIMIT 1`,
+          [username, org]
+        );
+        if (orgCheck.rows.length > 0) {
+          await client.query('ROLLBACK');
+          return { error: `Contributor "${username}" already has a reservation in ${org} (${orgCheck.rows[0].group_id}). Only 1 reservation per organization is allowed.` };
         }
 
         await client.query(
@@ -297,6 +318,7 @@ if (process.env.DATABASE_URL) {
         return {
           group_name: grpCheck.rows[0].group_name,
           repo: grpCheck.rows[0].repo,
+          org,
           issues: JSON.parse(grpCheck.rows[0].issues_json)
         };
       } catch (err) {
@@ -395,7 +417,7 @@ if (process.env.DATABASE_URL) {
         CREATE TABLE IF NOT EXISTS reservations (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           group_id TEXT NOT NULL UNIQUE,
-          username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+          username TEXT NOT NULL COLLATE NOCASE,
           device_id TEXT DEFAULT NULL,
           created_at TEXT NOT NULL,
           FOREIGN KEY(group_id) REFERENCES groups(id)
@@ -417,12 +439,17 @@ if (process.env.DATABASE_URL) {
         );
       `);
 
-  // Remove the old per-device UNIQUE/NOT NULL restriction from existing SQLite
-  // databases. SQLite cannot drop constraints, so rebuild the table once.
+  // Remove legacy per-device UNIQUE/NOT NULL and per-username UNIQUE
+  // restrictions from existing SQLite databases. SQLite cannot drop
+  // constraints, so rebuild the table once when either is present.
   const reservationSchema = db.prepare(
     "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'reservations'"
   ).get();
-  if (reservationSchema && /device_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(reservationSchema.sql)) {
+  const hasLegacyReservationConstraint = reservationSchema && (
+    /device_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(reservationSchema.sql) ||
+    /username\s+TEXT\s+NOT\s+NULL\s+COLLATE\s+NOCASE\s+UNIQUE/i.test(reservationSchema.sql)
+  );
+  if (hasLegacyReservationConstraint) {
     db.exec('PRAGMA foreign_keys = OFF;');
     db.exec('BEGIN;');
     try {
@@ -431,7 +458,7 @@ if (process.env.DATABASE_URL) {
         CREATE TABLE reservations (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           group_id TEXT NOT NULL UNIQUE,
-          username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+          username TEXT NOT NULL COLLATE NOCASE,
           device_id TEXT DEFAULT NULL,
           created_at TEXT NOT NULL,
           FOREIGN KEY(group_id) REFERENCES groups(id)
@@ -554,40 +581,64 @@ if (process.env.DATABASE_URL) {
     async getUserStatus(username) {
       const assigned = await this.getAssignedSet();
       if (username) {
-        const usr = db.prepare(`
+        const rows = db.prepare(`
           SELECT r.*, g.group_name, g.repo, g.issues_json
-          FROM reservations r JOIN groups g ON r.group_id = g.id WHERE r.username = ? COLLATE NOCASE
-        `).get(username);
-        if (usr) {
-          return { has_booked: true, reason: 'username_limit', reservation: {
+          FROM reservations r JOIN groups g ON r.group_id = g.id
+          WHERE r.username = ? COLLATE NOCASE
+          ORDER BY r.created_at DESC
+        `).all(username);
+        if (rows.length > 0) {
+          const reservations = rows.map(usr => ({
             group_id: usr.group_id, group_name: usr.group_name, username: usr.username,
-            repo: usr.repo, issues: JSON.parse(usr.issues_json), created_at: usr.created_at,
+            repo: usr.repo, org: orgOfRepo(usr.repo), issues: JSON.parse(usr.issues_json),
+            created_at: usr.created_at,
             is_assigned: assigned.has(usr.username.toLowerCase())
-          }};
+          }));
+          return {
+            has_booked: true,
+            reservation: reservations[0],
+            reservations,
+            reserved_orgs: [...new Set(reservations.map(r => r.org))]
+          };
         }
       }
-      return { has_booked: false, reservation: null };
+      return { has_booked: false, reservation: null, reservations: [], reserved_orgs: [] };
     },
     async book(groupId, username, deviceId, nowIso) {
-      const existingUser = db.prepare('SELECT * FROM reservations WHERE username = ? COLLATE NOCASE').get(username);
-      if (existingUser) return { error: `Contributor "${username}" has already reserved "${existingUser.group_id}". 1 booking allowed.` };
-
-      const targetGroup = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId);
-      if (!targetGroup) return { notFound: true };
-      if (targetGroup.booked_by !== null) return { error: `Group already claimed by @${targetGroup.booked_by}. Choose another group.` };
-
-      db.exec('BEGIN TRANSACTION;');
+      db.exec('BEGIN IMMEDIATE;');
       try {
+        const targetGroup = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId);
+        if (!targetGroup) {
+          db.exec('ROLLBACK;');
+          return { notFound: true };
+        }
+        if (targetGroup.booked_by !== null) {
+          db.exec('ROLLBACK;');
+          return { error: `Group already claimed by @${targetGroup.booked_by}. Choose another group.` };
+        }
+
+        const org = orgOfRepo(targetGroup.repo);
+        const userRows = db.prepare(`
+          SELECT r.group_id, g.repo
+          FROM reservations r JOIN groups g ON r.group_id = g.id
+          WHERE r.username = ? COLLATE NOCASE
+        `).all(username);
+        const sameOrg = userRows.find(r => orgOfRepo(r.repo) === org);
+        if (sameOrg) {
+          db.exec('ROLLBACK;');
+          return { error: `Contributor "${username}" already has a reservation in ${org} (${sameOrg.group_id}). Only 1 reservation per organization is allowed.` };
+        }
+
         db.prepare('INSERT INTO reservations (group_id, username, device_id, created_at) VALUES (?, ?, ?, ?)').run(groupId, username, deviceId, nowIso);
         db.prepare('UPDATE groups SET booked_by = ?, booked_at = ?, device_id = ? WHERE id = ?').run(username, nowIso, deviceId, groupId);
         db.exec('COMMIT;');
+        return {
+          group_name: targetGroup.group_name, repo: targetGroup.repo, org, issues: JSON.parse(targetGroup.issues_json)
+        };
       } catch (e) {
         db.exec('ROLLBACK;');
         throw e;
       }
-      return {
-        group_name: targetGroup.group_name, repo: targetGroup.repo, issues: JSON.parse(targetGroup.issues_json)
-      };
     },
     async getSchedule() {
       const assigned = await this.getAssignedSet();
@@ -743,6 +794,7 @@ app.post('/api/book', async (req, res) => {
         group_name: result.group_name,
         username: cleanUser,
         repo: result.repo,
+        org: result.org,
         issues: result.issues,
         created_at: nowIso
       }
@@ -787,6 +839,10 @@ app.get('/api/schedule', async (req, res) => {
 // vanish once the work is finished.
 const GH_API_BASE = process.env.GITHUB_API_BASE || 'https://api.github.com';
 const SYNC_INTERVAL_MS = Math.max(60 * 1000, parseInt(process.env.ASSIGNMENT_SYNC_INTERVAL_MS, 10) || 15 * 60 * 1000);
+
+function orgOfRepo(repo) {
+  return String(repo || '').split('/')[0].trim().toLowerCase();
+}
 
 function issueStateKey(repo, number) {
   return `${String(repo).toLowerCase()}#${number}`;

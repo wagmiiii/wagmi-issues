@@ -16,7 +16,7 @@ This guide explains how to operate, configure, and generate issue groups for the
                  │  adds new issues, removes closed/assigned issues (booked groups untouched)
                  ▼
 ┌─────────────────────────┐
-│ Database (Postgres/     │ ──> Atomic 1-per-username reservations
+│ Database (Postgres/     │ ──> Atomic 1-per-org-per-username reservations
 │ SQLite)                 │
 └─────────────────────────┘
         │
