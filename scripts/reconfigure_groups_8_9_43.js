@@ -3,7 +3,7 @@ const { DatabaseSync } = require('node:sqlite');
 const fs = require('fs');
 const path = require('path');
 
-const NEON_URL = process.env.DATABASE_URL || 'postgresql://neondb_owner:npg_ko9rmLel3JsF@ep-rapid-pond-be1o1sdg-pooler.c-9.us-east-2.aws.neon.tech/neondb?sslmode=require';
+const NEON_URL = process.env.DATABASE_URL;
 const groupsJsonPath = path.join(__dirname, '..', 'groups.json');
 const sqliteDbPath = path.join(__dirname, '..', 'scheduler.db');
 
@@ -32,6 +32,10 @@ const newGroup43 = {
 };
 
 async function updatePostgres() {
+  if (!NEON_URL) {
+    console.log('DATABASE_URL is not set; skipping Postgres update.');
+    return;
+  }
   console.log('Connecting to Neon PostgreSQL...');
   const pool = new Pool({
     connectionString: NEON_URL,

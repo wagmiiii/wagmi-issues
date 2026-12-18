@@ -114,10 +114,10 @@
             Phase 1 · Contributor Dispatch
           </div>
           <h2 class="text-xl sm:text-2xl font-bold tracking-tight text-white">
-            Reserve your Stellar Wave issue triplet.
+            Reserve your Stellar Wave issue group.
           </h2>
           <p class="text-xs sm:text-sm text-neutral-400 leading-relaxed max-w-xl">
-            Each group contains 3 verified issues. To maintain fair distribution across contributors, each GitHub username and device is restricted to <span class="text-white font-medium">one reservation</span>.
+            Each group contains up to 4 verified issues. To maintain fair distribution across contributors, each GitHub username and device is restricted to <span class="text-white font-medium">one reservation</span>.
           </p>
 
           <!-- Username Input Flow -->
@@ -178,17 +178,7 @@
     <section class="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-neutral-800 pb-4">
       
       <!-- Repository Filters (Available counts only) -->
-      <div class="flex flex-wrap items-center gap-1.5">
-        <button data-filter="all" class="filter-tab px-3 py-1.5 text-xs mono uppercase border border-white bg-white text-black font-semibold transition">
-          All Available [ <span id="countAvailable">84</span> ]
-        </button>
-        <button data-filter="guage" class="filter-tab px-3 py-1.5 text-xs mono uppercase btn-outline">
-          guage [ <span id="countGuage">42</span> ]
-        </button>
-        <button data-filter="x402" class="filter-tab px-3 py-1.5 text-xs mono uppercase btn-outline">
-          x402-facilitator [ <span id="countX402">42</span> ]
-        </button>
-      </div>
+      <div id="repoFilters" class="flex flex-wrap items-center gap-1.5"></div>
 
       <!-- Search Input -->
       <div class="flex items-center gap-3">
@@ -251,13 +241,9 @@
     const myReservationDetails = document.getElementById('myReservationDetails');
     const myIssuesPills = document.getElementById('myIssuesPills');
     const groupsGrid = document.getElementById('groupsGrid');
-    const countAvailable = document.getElementById('countAvailable');
-    const countAll = document.getElementById('countAll');
-    const countGuage = document.getElementById('countGuage');
-    const countX402 = document.getElementById('countX402');
     const navReservedCount = document.getElementById('navReservedCount');
     const searchInput = document.getElementById('searchInput');
-    const filterTabs = document.querySelectorAll('.filter-tab');
+    const repoFilters = document.getElementById('repoFilters');
     const connectionStatus = document.getElementById('connectionStatus');
 
     if (currentUser) {
@@ -360,15 +346,26 @@
 
     function updateCounters() {
       const openGroups = groups.filter(g => g.is_available);
-      const avail = openGroups.length;
-      const booked = groups.length - avail;
-      const guageAvail = openGroups.filter(g => g.repo_short === 'guage').length;
-      const x402Avail = openGroups.filter(g => g.repo_short === 'x402-facilitator-stellar').length;
+      navReservedCount.textContent = groups.length - openGroups.length;
+      renderFilterTabs(openGroups);
+    }
 
-      countAvailable.textContent = avail;
-      countGuage.textContent = guageAvail;
-      countX402.textContent = x402Avail;
-      navReservedCount.textContent = booked;
+    function renderFilterTabs(openGroups) {
+      const counts = new Map();
+      for (const g of openGroups) {
+        counts.set(g.repo_short, (counts.get(g.repo_short) || 0) + 1);
+      }
+      const tabs = [{ key: 'all', label: 'All Available', count: openGroups.length }];
+      for (const repoShort of [...counts.keys()].sort((a, b) => a.localeCompare(b))) {
+        tabs.push({ key: repoShort, label: repoShort, count: counts.get(repoShort) });
+      }
+      if (!tabs.some(t => t.key === activeFilter)) activeFilter = 'all';
+      repoFilters.innerHTML = tabs.map(t => {
+        const cls = t.key === activeFilter
+          ? 'filter-tab px-3 py-1.5 text-xs mono uppercase border border-white bg-white text-black font-semibold transition'
+          : 'filter-tab px-3 py-1.5 text-xs mono uppercase btn-outline';
+        return `<button data-filter="${escapeHtml(t.key)}" class="${cls}">${escapeHtml(t.label)} [ <span>${t.count}</span> ]</button>`;
+      }).join('');
     }
 
     // Render Grid - STRICTLY AVAILABLE SLOTS ONLY
@@ -377,9 +374,8 @@
         // Exclude all booked/filled slots from this view
         if (!g.is_available) return false;
 
-        // Repository filters
-        if (activeFilter === 'guage' && g.repo_short !== 'guage') return false;
-        if (activeFilter === 'x402' && g.repo_short !== 'x402-facilitator-stellar') return false;
+        // Repository filter
+        if (activeFilter !== 'all' && g.repo_short !== activeFilter) return false;
 
         // Search query
         if (searchQuery) {
@@ -416,7 +412,7 @@
               onclick="bookGroup('${g.id}')" 
               class="w-full py-2 btn-solid text-xs font-bold mono uppercase tracking-wider transition flex items-center justify-center gap-2"
             >
-              <span>RESERVE TRIPLET</span>
+              <span>RESERVE GROUP</span>
               <span>→</span>
             </button>
           `;
@@ -522,21 +518,22 @@
         }
       });
 
+      evtSource.addEventListener('pool_updated', () => {
+        loadGroups();
+      });
+
       evtSource.onerror = () => {
         connectionStatus.innerHTML = '<span class="w-1.5 h-1.5 bg-neutral-600"></span><span>SYNC: RECONNECTING</span>';
       };
     }
 
     // Filter Listeners
-    filterTabs.forEach(tab => {
-      tab.addEventListener('click', () => {
-        filterTabs.forEach(t => {
-          t.className = 'filter-tab px-3 py-1.5 text-xs mono uppercase btn-outline';
-        });
-        tab.className = 'filter-tab px-3 py-1.5 text-xs mono uppercase border border-white bg-white text-black font-semibold transition';
-        activeFilter = tab.getAttribute('data-filter');
-        renderGroups();
-      });
+    repoFilters.addEventListener('click', (e) => {
+      const tab = e.target.closest('.filter-tab');
+      if (!tab) return;
+      activeFilter = tab.getAttribute('data-filter') || 'all';
+      renderFilterTabs(groups.filter(g => g.is_available));
+      renderGroups();
     });
 
     searchInput.addEventListener('input', (e) => {

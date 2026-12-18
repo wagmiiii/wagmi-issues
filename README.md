@@ -9,6 +9,8 @@ A lightweight, real-time web application for reserving issue groups across GitHu
   - Atomic reservations backed by SQLite (`node:sqlite`).
 - **Real-Time Sync:** Server-Sent Events (SSE) update all open contributor browsers live when any slot is reserved.
 - **Architectural UI:** Minimalist, monochrome, sharp square geometry.
+- **Automatic Pool Refresh:** Polls open, unassigned labeled issues from the configured repositories on startup, on a schedule, and via GitHub webhook; adds new issues and removes closed/assigned ones automatically.
+- **Public Schedule Board:** Maintainers, contributors, and AI agents can view the schedule at `/bookings.html` or `GET /api/schedule` (no admin details or device identifiers exposed).
 - **Maintainer Tools:** Automated issue sync script, database reset utilities, and CSV export.
 
 ---
@@ -34,7 +36,7 @@ To sync new issues from any repository, configure labels, or reset the database,
 npm run sync-issues
 
 # Or pass them directly:
-python3 scripts/sync_issues.py --repos https://github.com/owner/repo1 --label "Stellar Wave" --size 3
+python3 scripts/sync_issues.py --repos https://github.com/owner/repo1 --label "Stellar Wave" --size 4
 
 # Reset reservations and re-seed:
 npm run reset-db

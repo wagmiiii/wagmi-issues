@@ -3,7 +3,7 @@
 sync_issues.py
 
 Interactive & CLI tool for maintainers to fetch labeled GitHub issues across
-specified repositories, group them into batches (default: threes), and generate:
+specified repositories, group them into batches (default: fours), and generate:
   1. A structured JSON seed file (groups.json) for the scheduler server.
   2. A clean Markdown reference file (ISSUES_GROUPED.md).
 """
@@ -38,15 +38,15 @@ def check_gh_cli():
         sys.exit(1)
 
 def fetch_labeled_issues(repo: str, label: str):
-    """Fetch open issues with the specified label from GitHub."""
-    print(f"-> Fetching open issues from '{repo}' with label '{label}'...")
+    """Fetch open, unassigned issues with the specified label from GitHub."""
+    print(f"-> Fetching open unassigned issues from '{repo}' with label '{label}'...")
     cmd = [
         'gh', 'issue', 'list',
         '--repo', repo,
         '--state', 'open',
         '--label', label,
         '--limit', '1000',
-        '--json', 'number,title,labels,url'
+        '--json', 'number,title,labels,url,assignees'
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
@@ -54,8 +54,12 @@ def fetch_labeled_issues(repo: str, label: str):
         return []
     
     issues = json.loads(res.stdout)
+    unassigned = [i for i in issues if not i.get('assignees')]
+    skipped = len(issues) - len(unassigned)
+    if skipped:
+        print(f"   Skipped {skipped} already-assigned issue(s).")
     # Sort ascending by issue number
-    return sorted(issues, key=lambda x: x['number'])
+    return sorted(unassigned, key=lambda x: x['number'])
 
 def chunk_list(lst, n):
     for i in range(0, len(lst), n):
@@ -78,8 +82,8 @@ def main():
     parser.add_argument(
         '--size',
         type=int,
-        default=3,
-        help="Number of issues per group (default: 3)."
+        default=4,
+        help="Number of issues per group (default: 4)."
     )
     parser.add_argument(
         '--out-json',
@@ -171,7 +175,7 @@ def main():
     md_path = os.path.join(base_dir, args.out_md) if not os.path.isabs(args.out_md) else args.out_md
     md_lines = [
         f"# Issue Groups Reference\n",
-        f"Generated from open issues with label `{label}`.\n",
+        f"Generated from open, unassigned issues with label `{label}`.\n",
         f"### Summary",
         f"- **Total Labeled Issues:** {total_issues}",
         f"- **Total Groups:** {len(all_groups)} (group size: {group_size})"

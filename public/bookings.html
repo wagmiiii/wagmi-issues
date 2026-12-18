@@ -58,7 +58,7 @@
     <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
       <div class="border border-neutral-800 bg-neutral-950 p-4">
         <div class="text-[10px] mono uppercase tracking-widest text-neutral-500">Total Groups</div>
-        <div id="metricTotal" class="text-xl font-bold text-white mono mt-1">84</div>
+        <div id="metricTotal" class="text-xl font-bold text-white mono mt-1">0</div>
       </div>
       <div class="border border-neutral-800 bg-neutral-950 p-4">
         <div class="text-[10px] mono uppercase tracking-widest text-neutral-500">Total Booked</div>
@@ -155,7 +155,7 @@
 
     async function fetchReservations() {
       try {
-        const res = await fetch('/api/admin/reservations');
+        const res = await fetch('/api/schedule');
         const data = await res.json();
         if (data.success) {
           reservations = data.reservations;

@@ -1,0 +1,21 @@
+{
+  "label": "Stellar Wave",
+  "groupSize": 4,
+  "repos": [
+    "Tollcraft/soroban-cost-linter",
+    "Tollcraft/soroban-cost-profiler",
+    "Tollcraft/soroban-budget-assert",
+    "accensa/accensa-app",
+    "accensa/accensa-contracts",
+    "accensa/x402-facilitator-stellar",
+    "posture-sec/guage",
+    "posture-sec/airlock",
+    "posture-sec/stellar-account-fixtures",
+    "posture-sec/stellar-posture-watch",
+    "pactwright/pactwright-contracts",
+    "pactwright/pactwright-kit",
+    "SoroSentinel/Sorosentinel-intel",
+    "SoroSentinel/Sorosentinel-scan",
+    "SoroSentinel/Sorosentinel-guard"
+  ]
+}

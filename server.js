@@ -7,9 +7,31 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const seedData = JSON.parse(fs.readFileSync(path.join(__dirname, 'groups.json'), 'utf8'));
 
+const poolConfig = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, 'repos.json'), 'utf8'));
+  } catch (e) {
+    return {};
+  }
+})();
+const POOL_LABEL = process.env.SCHEDULER_LABEL || poolConfig.label || 'Stellar Wave';
+const POOL_GROUP_SIZE = Math.max(1, parseInt(process.env.SCHEDULER_GROUP_SIZE, 10) || parseInt(poolConfig.groupSize, 10) || 4);
+const POOL_REPOS = [...new Set(
+  (process.env.SCHEDULER_REPOS
+    ? process.env.SCHEDULER_REPOS.split(',')
+    : (poolConfig.repos || [])
+  )
+    .map(r => String(r).trim()
+      .replace(/^https?:\/\/github\.com\//i, '')
+      .replace(/\.git$/i, '')
+      .replace(/\/$/, ''))
+    .filter(r => /^[\w.-]+\/[\w.-]+$/.test(r))
+)];
+const POOL_SYNC_INTERVAL_MS = Math.max(60 * 1000, parseInt(process.env.POOL_SYNC_INTERVAL_MS, 10) || 5 * 60 * 1000);
+
 // Assigned contributors live in the database (table: assigned_users) and are
-// refreshed from GitHub by POST /api/admin/sync-assigned. The committed JSON
-// file is only a one-time seed for databases created before that table existed.
+// refreshed automatically from GitHub. The committed JSON file is only a
+// one-time seed for databases created before that table existed.
 const ASSIGNED_TTL_MS = 30 * 1000;
 
 function readAssignedSeed() {
@@ -79,17 +101,19 @@ if (process.env.DATABASE_URL) {
       // Databases created before assignees were recorded need the column added.
       await pool.query('ALTER TABLE issue_states ADD COLUMN IF NOT EXISTS assignees TEXT');
 
-      // Seed or sync groups if needed
-      for (const item of seedData) {
-        await pool.query(
-          `INSERT INTO groups (id, group_name, repo, repo_short, issues_json, count)
-           VALUES ($1, $2, $3, $4, $5, $6)
-           ON CONFLICT (id) DO UPDATE SET
-             group_name = EXCLUDED.group_name,
-             issues_json = EXCLUDED.issues_json,
-             count = EXCLUDED.count`,
-          [item.id, item.group_name, item.repo, item.repo_short, JSON.stringify(item.issues), item.count]
-        );
+      // Only seed groups.json into an empty database. Once the scheduler is
+      // running, the GitHub pool refresh owns the available groups.
+      const existingGroups = await pool.query('SELECT COUNT(*) as count FROM groups');
+      if (parseInt(existingGroups.rows[0].count, 10) === 0) {
+        for (const item of seedData) {
+          await pool.query(
+            `INSERT INTO groups (id, group_name, repo, repo_short, issues_json, count)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (id) DO NOTHING`,
+            [item.id, item.group_name, item.repo, item.repo_short, JSON.stringify(item.issues), item.count]
+          );
+        }
+        console.log(`Seeded ${seedData.length} groups from groups.json`);
       }
       const assignedCount = await pool.query('SELECT COUNT(*) FROM assigned_users');
       if (parseInt(assignedCount.rows[0].count, 10) === 0) {
@@ -284,10 +308,10 @@ if (process.env.DATABASE_URL) {
       }
     },
 
-    async getAdminReservations() {
+    async getSchedule() {
       const assigned = await this.getAssignedSet();
       const rows = await pool.query(`
-        SELECT r.id as reservation_id, r.group_id, g.group_name, g.repo, g.issues_json, r.username, r.device_id, r.created_at
+        SELECT r.id as reservation_id, r.group_id, g.group_name, g.repo, g.issues_json, r.username, r.created_at
         FROM reservations r JOIN groups g ON r.group_id = g.id
         ORDER BY r.created_at DESC
       `);
@@ -299,7 +323,6 @@ if (process.env.DATABASE_URL) {
         repo: r.repo,
         issues: JSON.parse(r.issues_json),
         username: r.username,
-        device_id: r.device_id,
         created_at: r.created_at,
         is_assigned: assigned.has(r.username.toLowerCase())
       }));
@@ -313,17 +336,32 @@ if (process.env.DATABASE_URL) {
       };
     },
 
-    async release(groupId) {
-      const existing = (await pool.query('SELECT * FROM groups WHERE id = $1', [groupId])).rows[0];
-      if (!existing || !existing.booked_by) return null;
-
+    async replaceAvailableGroups(newGroups) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        await client.query('DELETE FROM reservations WHERE group_id = $1', [groupId]);
-        await client.query('UPDATE groups SET booked_by = NULL, booked_at = NULL, device_id = NULL WHERE id = $1', [groupId]);
+        const booked = (await client.query(
+          'SELECT id, repo, issues_json FROM groups WHERE booked_by IS NOT NULL'
+        )).rows;
+        const bookedIds = new Set(booked.map(b => b.id));
+        const bookedIssueKeys = new Set();
+        for (const b of booked) {
+          let list = [];
+          try { list = JSON.parse(b.issues_json); } catch (e) {}
+          for (const issue of list) bookedIssueKeys.add(issueStateKey(b.repo, issue.number));
+        }
+
+        await client.query('DELETE FROM groups WHERE booked_by IS NULL');
+        for (const g of newGroups) {
+          if (bookedIds.has(g.id)) continue;
+          if ((g.issues || []).some(i => bookedIssueKeys.has(issueStateKey(g.repo, i.number)))) continue;
+          await client.query(
+            `INSERT INTO groups (id, group_name, repo, repo_short, issues_json, count)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [g.id, g.group_name, g.repo, g.repo_short, JSON.stringify(g.issues), g.count]
+          );
+        }
         await client.query('COMMIT');
-        return existing;
       } catch (e) {
         await client.query('ROLLBACK');
         throw e;
@@ -386,17 +424,18 @@ if (process.env.DATABASE_URL) {
     // Column already exists.
   }
 
-  const insertGroupStmt = db.prepare(`
-    INSERT INTO groups (id, group_name, repo, repo_short, issues_json, count)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT (id) DO UPDATE SET
-      group_name = excluded.group_name,
-      issues_json = excluded.issues_json,
-      count = excluded.count
-  `);
-
-  for (const item of seedData) {
-    insertGroupStmt.run(item.id, item.group_name, item.repo, item.repo_short, JSON.stringify(item.issues), item.count);
+  // Only seed groups.json into an empty database. Once the scheduler is
+  // running, the GitHub pool refresh owns the available groups.
+  if (db.prepare('SELECT COUNT(*) AS c FROM groups').get().c === 0) {
+    const insertGroupStmt = db.prepare(`
+      INSERT INTO groups (id, group_name, repo, repo_short, issues_json, count)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (id) DO NOTHING
+    `);
+    for (const item of seedData) {
+      insertGroupStmt.run(item.id, item.group_name, item.repo, item.repo_short, JSON.stringify(item.issues), item.count);
+    }
+    console.log(`Seeded ${seedData.length} groups from groups.json`);
   }
 
   if (db.prepare('SELECT COUNT(*) AS c FROM assigned_users').get().c === 0) {
@@ -533,17 +572,17 @@ if (process.env.DATABASE_URL) {
         group_name: targetGroup.group_name, repo: targetGroup.repo, issues: JSON.parse(targetGroup.issues_json)
       };
     },
-    async getAdminReservations() {
+    async getSchedule() {
       const assigned = await this.getAssignedSet();
       const rows = db.prepare(`
-        SELECT r.id as reservation_id, r.group_id, g.group_name, g.repo, g.issues_json, r.username, r.device_id, r.created_at
+        SELECT r.id as reservation_id, r.group_id, g.group_name, g.repo, g.issues_json, r.username, r.created_at
         FROM reservations r JOIN groups g ON r.group_id = g.id ORDER BY r.created_at DESC
       `).all();
       const totalGroups = db.prepare('SELECT COUNT(*) as count FROM groups').get().count;
       const formatted = rows.map(r => ({
         reservation_id: r.reservation_id, group_id: r.group_id, group_name: r.group_name,
         repo: r.repo, issues: JSON.parse(r.issues_json), username: r.username,
-        device_id: r.device_id, created_at: r.created_at,
+        created_at: r.created_at,
         is_assigned: assigned.has(r.username.toLowerCase())
       }));
       return {
@@ -555,15 +594,29 @@ if (process.env.DATABASE_URL) {
         reservations: formatted
       };
     },
-    async release(groupId) {
-      const existing = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId);
-      if (!existing || !existing.booked_by) return null;
-      db.exec('BEGIN TRANSACTION;');
+    async replaceAvailableGroups(newGroups) {
+      db.exec('BEGIN IMMEDIATE;');
       try {
-        db.prepare('DELETE FROM reservations WHERE group_id = ?').run(groupId);
-        db.prepare('UPDATE groups SET booked_by = NULL, booked_at = NULL, device_id = NULL WHERE id = ?').run(groupId);
+        const booked = db.prepare('SELECT id, repo, issues_json FROM groups WHERE booked_by IS NOT NULL').all();
+        const bookedIds = new Set(booked.map(b => b.id));
+        const bookedIssueKeys = new Set();
+        for (const b of booked) {
+          let list = [];
+          try { list = JSON.parse(b.issues_json); } catch (e) {}
+          for (const issue of list) bookedIssueKeys.add(issueStateKey(b.repo, issue.number));
+        }
+
+        db.prepare('DELETE FROM groups WHERE booked_by IS NULL').run();
+        const ins = db.prepare(`
+          INSERT INTO groups (id, group_name, repo, repo_short, issues_json, count)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `);
+        for (const g of newGroups) {
+          if (bookedIds.has(g.id)) continue;
+          if ((g.issues || []).some(i => bookedIssueKeys.has(issueStateKey(g.repo, i.number)))) continue;
+          ins.run(g.id, g.group_name, g.repo, g.repo_short, JSON.stringify(g.issues), g.count);
+        }
         db.exec('COMMIT;');
-        return existing;
       } catch (e) {
         db.exec('ROLLBACK;');
         throw e;
@@ -573,7 +626,14 @@ if (process.env.DATABASE_URL) {
 }
 
 // App middlewares & routes
-app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+app.use(express.json({ limit: '10kb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // SSE
@@ -589,8 +649,7 @@ app.get('/api/events', (req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
-    'Connection': 'keep-alive',
-    'Access-Control-Allow-Origin': '*'
+    'Connection': 'keep-alive'
   });
   res.write(': connected\n\n');
   sseClients.add(res);
@@ -633,10 +692,10 @@ app.post('/api/book', async (req, res) => {
   if (!cleanUser || cleanUser.length < 2 || cleanUser.length > 40 || !/^[a-zA-Z0-9_\-]+$/.test(cleanUser)) {
     return res.status(400).json({ success: false, error: 'Valid username (letters, numbers, _, -) required.' });
   }
-  if (!cleanDevice || cleanDevice.length < 10) {
+  if (!cleanDevice || cleanDevice.length < 10 || cleanDevice.length > 120) {
     return res.status(400).json({ success: false, error: 'Valid device identifier required.' });
   }
-  if (!cleanGroup) {
+  if (!cleanGroup || cleanGroup.length > 160) {
     return res.status(400).json({ success: false, error: 'Group ID is required.' });
   }
 
@@ -652,7 +711,7 @@ app.post('/api/book', async (req, res) => {
     }
 
     // Explicit audit log to stdout for permanent log tracing
-    console.log(`[BOOKING] @${cleanUser} reserved "${cleanGroup}" at ${nowIso} (device: ${cleanDevice})`);
+    console.log(`[BOOKING] @${cleanUser} reserved "${cleanGroup}" at ${nowIso}`);
 
     broadcastEvent('booked', {
       group_id: cleanGroup,
@@ -678,10 +737,11 @@ app.post('/api/book', async (req, res) => {
   }
 });
 
-// GET /api/admin/reservations
-app.get('/api/admin/reservations', async (req, res) => {
+// GET /api/schedule — public read-only board for maintainers, contributors,
+// and agents. Device identifiers are never exposed.
+app.get('/api/schedule', async (req, res) => {
   try {
-    const data = await dbAdapter.getAdminReservations();
+    const data = await dbAdapter.getSchedule();
     const reservations = await decorateMany(data.reservations);
     res.json({
       success: true,
@@ -695,25 +755,7 @@ app.get('/api/admin/reservations', async (req, res) => {
       total_pending: reservations.filter(r => !r.is_assigned && !r.taken_by_others && r.completion !== 'completed').length
     });
   } catch (err) {
-    console.error('adminReservations error:', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// POST /api/admin/release
-app.post('/api/admin/release', async (req, res) => {
-  const { group_id } = req.body;
-  if (!group_id) return res.status(400).json({ success: false, error: 'group_id required' });
-
-  try {
-    const released = await dbAdapter.release(group_id);
-    if (!released) return res.status(404).json({ success: false, error: 'Group not currently booked' });
-
-    console.log(`[RELEASE] Reservation for "${group_id}" released.`);
-    broadcastEvent('booked', { group_id, booked_by: null, booked_at: null });
-    res.json({ success: true, message: `Reservation for ${released.group_name} released.` });
-  } catch (err) {
-    console.error('release error:', err);
+    console.error('schedule error:', err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -793,13 +835,12 @@ async function decorateMany(groups) {
 }
 
 async function ghGet(p) {
-  const res = await fetch(`${GH_API_BASE}${p}`, {
-    headers: {
-      Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'wagmi-issues-scheduler'
-    }
-  });
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'wagmi-issues-scheduler'
+  };
+  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  const res = await fetch(`${GH_API_BASE}${p}`, { headers });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
@@ -810,6 +851,159 @@ async function mapLimit(items, limit, fn) {
     while (queue.length) await fn(queue.shift());
   });
   await Promise.all(workers);
+}
+
+// --- Automatic available-pool refresh ---------------------------------------
+// Periodically rebuilds the unbooked groups from currently open, unassigned
+// "Stellar Wave" issues across POOL_REPOS. New issues enter the pool, while
+// closed or newly assigned issues leave it. Booked groups are never touched.
+async function fetchOpenUnassignedIssues(repo) {
+  const issues = [];
+  const seen = new Set();
+  for (let page = 1; page <= 10; page += 1) {
+    const query = `state=open&labels=${encodeURIComponent(POOL_LABEL)}&per_page=100&page=${page}&sort=created&direction=asc`;
+    const data = await ghGet(`/repos/${repo}/issues?${query}`);
+    if (!Array.isArray(data)) throw new Error('Unexpected GitHub response');
+    for (const item of data) {
+      if (!item || item.pull_request) continue;
+      if (item.state !== 'open') continue;
+      if (Array.isArray(item.assignees) && item.assignees.length > 0) continue;
+      if (seen.has(item.number)) continue;
+      seen.add(item.number);
+      issues.push({
+        number: item.number,
+        url: item.html_url || `https://github.com/${repo}/issues/${item.number}`
+      });
+    }
+    if (data.length < 100) break;
+  }
+  return issues.sort((a, b) => a.number - b.number);
+}
+
+function buildGroupsForRepo(repo, issues, usedIds) {
+  const repoShort = repo.split('/').pop();
+  const slugBase = repoShort.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  const groups = [];
+  for (let i = 0; i < issues.length; i += POOL_GROUP_SIZE) {
+    let n = 1;
+    while (usedIds.has(`${slugBase}-group-${n}`)) n += 1;
+    const id = `${slugBase}-group-${n}`;
+    usedIds.add(id);
+    const chunk = issues.slice(i, i + POOL_GROUP_SIZE);
+    groups.push({
+      id,
+      group_name: `${repoShort} - Group ${n}`,
+      repo,
+      repo_short: repoShort,
+      issues: chunk,
+      count: chunk.length
+    });
+  }
+  return groups;
+}
+
+async function refreshPoolFromGitHub() {
+  if (!POOL_REPOS.length) {
+    throw new Error('No repositories configured (repos.json / SCHEDULER_REPOS)');
+  }
+  const current = await dbAdapter.getGroups();
+  const bookedGroups = current.filter(g => g.booked_by);
+  const usedIds = new Set(bookedGroups.map(g => g.id));
+  const bookedIssueKeys = new Set();
+  for (const g of bookedGroups) {
+    for (const issue of (g.issues || [])) {
+      bookedIssueKeys.add(issueStateKey(g.repo, issue.number));
+    }
+  }
+
+  const existingAvailableByRepo = new Map();
+  for (const g of current.filter(g => !g.booked_by)) {
+    const key = String(g.repo).toLowerCase();
+    if (!existingAvailableByRepo.has(key)) existingAvailableByRepo.set(key, []);
+    existingAvailableByRepo.get(key).push(g);
+  }
+
+  const refreshed = new Map();
+  const errors = [];
+  await mapLimit(POOL_REPOS, 3, async (repo) => {
+    try {
+      const issues = await fetchOpenUnassignedIssues(repo);
+      refreshed.set(repo, issues.filter(i => !bookedIssueKeys.has(issueStateKey(repo, i.number))));
+    } catch (err) {
+      errors.push(`${repo}: ${err.message}`);
+    }
+  });
+
+  if (refreshed.size === 0) {
+    throw new Error(`Could not refresh any repository (${errors[0] || 'no repositories configured'}); kept previous pool.`);
+  }
+
+  const nextGroups = [];
+  const refreshedLower = new Set([...refreshed.keys()].map(r => r.toLowerCase()));
+
+  // Keep available groups for repositories whose GitHub lookup failed, and
+  // drop groups for repositories that are no longer configured.
+  for (const [repoKey, groups] of existingAvailableByRepo) {
+    if (refreshedLower.has(repoKey)) continue;
+    if (!POOL_REPOS.some(r => r.toLowerCase() === repoKey)) continue;
+    for (const g of groups) {
+      if (usedIds.has(g.id)) continue;
+      usedIds.add(g.id);
+      nextGroups.push(g);
+    }
+  }
+
+  let unassignedIssues = 0;
+  for (const repo of POOL_REPOS) {
+    const issues = refreshed.get(repo);
+    if (!issues) continue;
+    unassignedIssues += issues.length;
+    nextGroups.push(...buildGroupsForRepo(repo, issues, usedIds));
+  }
+
+  await dbAdapter.replaceAvailableGroups(nextGroups);
+
+  const refreshedAt = new Date().toISOString();
+  broadcastEvent('pool_updated', {
+    refreshed_at: refreshedAt,
+    groups_available: nextGroups.length
+  });
+
+  return {
+    repos_checked: refreshed.size,
+    repos_failed: errors.length,
+    unassigned_issues: unassignedIssues,
+    groups_available: nextGroups.length,
+    refreshed_at: refreshedAt,
+    errors
+  };
+}
+
+let poolInFlight = null;
+let poolQueued = false;
+
+async function runPoolRefresh(reason) {
+  if (poolInFlight) {
+    poolQueued = true;
+    return poolInFlight;
+  }
+  poolInFlight = (async () => {
+    try {
+      const result = await refreshPoolFromGitHub();
+      console.log(`[POOL:${reason}] refreshed ${result.repos_checked} repo(s), ${result.groups_available} available group(s), ${result.unassigned_issues} unassigned issue(s); ${result.repos_failed} repo error(s)`);
+      return result;
+    } catch (err) {
+      console.error(`[POOL:${reason}] skipped: ${err.message}`);
+      throw err;
+    } finally {
+      poolInFlight = null;
+      if (poolQueued) {
+        poolQueued = false;
+        setTimeout(() => { runPoolRefresh('queued').catch(() => {}); }, 5000).unref?.();
+      }
+    }
+  })();
+  return poolInFlight;
 }
 
 async function syncAssignedFromGitHub() {
@@ -922,21 +1116,10 @@ async function runSync(reason) {
   return syncInFlight;
 }
 
-// POST /api/admin/sync-assigned (manual trigger)
-app.post('/api/admin/sync-assigned', async (req, res) => {
-  try {
-    const result = await runSync('manual');
-    res.json({ success: true, ...result });
-  } catch (err) {
-    console.error('syncAssigned error:', err.message);
-    res.status(503).json({ success: false, error: err.message });
-  }
-});
-
-// POST /api/admin/gh-webhook (GitHub `issues` / `issue_comment` events)
+// POST /api/webhooks/github (GitHub `issues` / `issue_comment` events)
 // The shared secret is mandatory: an unauthenticated caller could otherwise
 // make the deployment fan out hundreds of API calls per request.
-app.post('/api/admin/gh-webhook', (req, res) => {
+function handleGitHubWebhook(req, res) {
   const secret = process.env.GITHUB_WEBHOOK_SECRET;
   if (!secret) {
     return res.status(503).json({ success: false, error: 'GITHUB_WEBHOOK_SECRET is not configured on the server' });
@@ -958,7 +1141,11 @@ app.post('/api/admin/gh-webhook', (req, res) => {
   // of API calls.
   res.status(202).json({ success: true, queued: true, event });
   runSync(`webhook:${event}`).catch(() => {});
-});
+  if (event === 'issues') runPoolRefresh(`webhook:${event}`).catch(() => {});
+}
+app.post('/api/webhooks/github', handleGitHubWebhook);
+// Legacy path retained so an existing GitHub webhook keeps working.
+app.post('/api/admin/gh-webhook', handleGitHubWebhook);
 
 // Start server
 (async () => {
@@ -970,9 +1157,17 @@ app.post('/api/admin/gh-webhook', (req, res) => {
   if (process.env.GITHUB_TOKEN) {
     runSync('startup').catch(() => {});
   } else {
-    console.log('[SYNC] GITHUB_TOKEN not set: automatic sync disabled, /api/admin/sync-assigned returns 503');
+    console.log('[SYNC] GITHUB_TOKEN not set: assignment sync disabled');
   }
   const reconcile = setInterval(() => { runSync('interval').catch(() => {}); }, SYNC_INTERVAL_MS);
   reconcile.unref();
   console.log(`[SYNC] Reconciling assigned status and issue state from GitHub every ${Math.round(SYNC_INTERVAL_MS / 60000)} min`);
+
+  if (!process.env.GITHUB_TOKEN) {
+    console.log('[POOL] GITHUB_TOKEN not set: pool refresh will use unauthenticated GitHub API limits');
+  }
+  runPoolRefresh('startup').catch(() => {});
+  const poolReconcile = setInterval(() => { runPoolRefresh('interval').catch(() => {}); }, POOL_SYNC_INTERVAL_MS);
+  poolReconcile.unref();
+  console.log(`[POOL] Refreshing available groups from GitHub every ${Math.round(POOL_SYNC_INTERVAL_MS / 60000)} min`);
 })();

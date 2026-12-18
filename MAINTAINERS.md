@@ -9,21 +9,21 @@ This guide explains how to operate, configure, and generate issue groups for the
 ```
 [ GitHub Issues ]
         │
-        ▼ (scripts/sync_issues.py via `gh` CLI)
+        ├──> scripts/sync_issues.py (via `gh` CLI) ──> groups.json (seed) + ISSUES_GROUPED.md
+        │
+        └──> server.js automatic pool refresh
+                 │  reads repos.json, polls open unassigned `Stellar Wave` issues
+                 │  adds new issues, removes closed/assigned issues (booked groups untouched)
+                 ▼
 ┌─────────────────────────┐
-│ groups.json             │ ──> Seed file (groups, issue URLs, counts)
-│ ISSUES_GROUPED.md       │ ──> Markdown reference table
+│ Database (Postgres/     │ ──> Atomic 1-per-user & 1-per-device reservations
+│ SQLite)                 │
 └─────────────────────────┘
         │
-        ▼ (server.js on startup or scripts/reset_db.js)
-┌─────────────────────────┐
-│ SQLite (scheduler.db)   │ ──> Atomic 1-per-user & 1-per-device reservations
-└─────────────────────────┘
-        │
-        ├──> GET /api/groups        (Returns unbooked groups)
+        ├──> GET /api/groups        (Available + booked groups)
+        ├──> GET /api/schedule      (Public read-only schedule; no device identifiers)
         ├──> POST /api/book         (Claims slot atomically)
-        ├──> GET /api/events        (Real-time Server-Sent Events sync)
-        └──> GET /api/admin/reservations (Populates Scheduled view)
+        └──> GET /api/events        (Real-time Server-Sent Events sync)
 ```
 
 ---
@@ -42,7 +42,7 @@ This guide explains how to operate, configure, and generate issue groups for the
 
 ## 3. Step 1: Generating Issue Groups (`sync-issues`)
 
-The generator script requires you to explicitly specify which repositories to target. It **does not** assume or hardcode any default repositories.
+The generator script requires you to explicitly specify which repositories to target. Only open issues that are **not already assigned** to anyone are grouped. The runtime pool refresh uses the repo list in `repos.json` (label `Stellar Wave`, group size 4 by default).
 
 ### Option A: Interactive Mode (Prompts you for input)
 ```bash
@@ -64,13 +64,13 @@ You can pass the repository links/names directly via flags:
 python3 scripts/sync_issues.py \
   --repos https://github.com/posture-sec/guage https://github.com/accensa/x402-facilitator-stellar \
   --label "Stellar Wave" \
-  --size 3
+  --size 4
 ```
 
 #### CLI Flags:
 * `--repos` *(Required)*: One or more full GitHub URLs or `owner/repo` names.
 * `--label` *(Required)*: Issue label to filter by (e.g. `"Stellar Wave"`, `"help wanted"`).
-* `--size` *(Optional, default: 3)*: Number of issues per group.
+* `--size` *(Optional, default: 4)*: Number of issues per group.
 * `--out-json` *(Optional, default: `groups.json`)*: Output path for the server seed file.
 * `--out-md` *(Optional, default: `ISSUES_GROUPED.md`)*: Output path for the Markdown reference document.
 
@@ -84,7 +84,9 @@ When `groups.json` is generated or updated, seed it into the database:
 # To populate or reset the database cleanly:
 npm run reset-db
 ```
-* Note: `server.js` also inserts missing groups automatically on startup without wiping existing reservations. Use `npm run reset-db` only when you want to start a fresh batch.
+* `server.js` only uses `groups.json` to seed an **empty** database. Once running, the automatic pool refresh owns the available (unbooked) groups and preserves all booked groups.
+* The refresh runs on startup, every `POOL_SYNC_INTERVAL_MS` (default 5 min), and on GitHub `issues` webhooks. It polls open, unassigned issues with the configured label across `repos.json` and regroups them by 4; closed or newly assigned issues drop out automatically.
+* Use `npm run reset-db` only when you want to start a fresh local SQLite batch.
 
 ---
 
@@ -104,9 +106,13 @@ npm start
 | `PORT` | `3000` | Port the HTTP server listens on |
 | `DB_PATH` | `./scheduler.db` | Path to persistent SQLite database file |
 | `DATABASE_URL` | *(unset)* | PostgreSQL connection string (Neon). When set, Postgres is used instead of SQLite |
-| `GITHUB_TOKEN` | *(unset)* | PAT used to read issue assignees/state. Without it, assignment sync is disabled and returns 503 |
-| `GITHUB_WEBHOOK_SECRET` | *(unset)* | Shared secret for `POST /api/admin/gh-webhook`. Without it the webhook returns 503 |
-| `SYNC_INTERVAL_MS` | `1800000` | Background reconcile period (minimum 60000) |
+| `GITHUB_TOKEN` | *(unset)* | PAT used to read issues, assignees and state. Without it, assignment sync is disabled and pool refresh uses the low unauthenticated rate limit |
+| `GITHUB_WEBHOOK_SECRET` | *(unset)* | Shared secret for `POST /api/webhooks/github` (legacy alias: `/api/admin/gh-webhook`). Without it the webhook returns 503 |
+| `SYNC_INTERVAL_MS` | `1800000` | Assignment/state reconcile period (minimum 60000) |
+| `POOL_SYNC_INTERVAL_MS` | `300000` | Available-pool refresh period (minimum 60000) |
+| `SCHEDULER_REPOS` | from `repos.json` | Optional comma-separated `owner/repo` override |
+| `SCHEDULER_LABEL` | `Stellar Wave` | Optional issue label override |
+| `SCHEDULER_GROUP_SIZE` | `4` | Optional group size override |
 | `GITHUB_API_BASE` | `https://api.github.com` | Override for local testing only |
 
 ---
@@ -115,13 +121,15 @@ npm start
 
 Maintainers can view live reservations in two ways:
 
-1. **Web Interface:** Navigate to `/bookings.html` (or click **Scheduled** in the top navigation). Includes an **Export CSV** button for reports.
-2. **CLI / Terminal:**
-   ```bash
-   # JSON API:
-   curl -s http://localhost:3000/api/admin/reservations | jq .
+The application is a public viewing/booking board for maintainers, contributors and AI agents. It exposes no admin UI or device identifiers.
 
-   # Direct SQLite Query:
+1. **Web Interface:** Navigate to `/bookings.html` (or click **Scheduled** in the top navigation). Includes an **Export CSV** button for reports.
+2. **JSON API (for maintainers and agents):**
+   ```bash
+   curl -s http://localhost:3000/api/schedule | jq .
+   ```
+3. **Direct SQLite Query (local only):**
+   ```bash
    sqlite3 scheduler.db "SELECT * FROM reservations;"
    ```
 
@@ -151,12 +159,10 @@ from GitHub and stores it in the `assigned_users` table:
 1. **On startup**, if `GITHUB_TOKEN` is set.
 2. **Every `SYNC_INTERVAL_MS`** (default 30 min) as a reconcile.
 3. **On a GitHub webhook** (recommended): repo → Settings → Webhooks → Add:
-   * Payload URL: `https://<your-host>/api/admin/gh-webhook`
+   * Payload URL: `https://<your-host>/api/webhooks/github`
    * Content type: `application/json`
    * Secret: same value as `GITHUB_WEBHOOK_SECRET`
    * Events: *Issues* and *Issue comments*
-4. **Manually:** `curl -X POST https://<your-host>/api/admin/sync-assigned`
-
 A sync only writes when it could actually read GitHub: if every lookup fails, or
 more than 10% error, it aborts and keeps the previous state, so a revoked token
 or an exhausted rate limit can never wipe the registry.
@@ -167,9 +173,9 @@ or an exhausted rate limit can never wipe the registry.
 
 ### Option A: Render.com (1-Click Deployment)
 The repository includes a ready-to-use [`render.yaml`](./render.yaml) blueprint:
-1. Push this repository to GitHub.
-2. Go to **Render Dashboard** → **New +** → **Blueprint** → Select your repository.
-3. Render automatically provisions the web service on Node 22 and attaches a persistent disk.
+1. Push this repository to GitHub; Render auto-deploys the connected `wagmi-issues` service on `main`.
+2. Set `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, and (if using Neon) `DATABASE_URL` in the Render service environment.
+3. Render provisions the web service on Node; make sure the GitHub webhook points to `https://<your-host>/api/webhooks/github`.
 
 ### Option B: Cloudflare Tunnel (Zero-config Public HTTPS)
 ```bash
