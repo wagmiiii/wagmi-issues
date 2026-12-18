@@ -77,8 +77,6 @@ if (process.env.DATABASE_URL) {
           created_at TEXT NOT NULL
         );
 
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_res_user_lower ON reservations (LOWER(username));
-
         CREATE TABLE IF NOT EXISTS assigned_users (
           username TEXT PRIMARY KEY,
           source TEXT NOT NULL DEFAULT 'github',
@@ -115,6 +113,12 @@ if (process.env.DATABASE_URL) {
         END $$;
       `);
       await pool.query('ALTER TABLE reservations ALTER COLUMN device_id DROP NOT NULL');
+
+      // Owner bulk allocations can place several groups under one handle. The
+      // public booking endpoint still limits contributors to one reservation,
+      // so drop the old username uniqueness indexes that would reject those rows.
+      await pool.query('DROP INDEX IF EXISTS idx_res_user_lower');
+      await pool.query('DROP INDEX IF EXISTS idx_reservations_username_lower');
 
       // Databases created before assignees were recorded need the column added.
       await pool.query('ALTER TABLE issue_states ADD COLUMN IF NOT EXISTS assignees TEXT');
