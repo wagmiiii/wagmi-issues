@@ -16,7 +16,7 @@ This guide explains how to operate, configure, and generate issue groups for the
                  │  adds new issues, removes closed/assigned issues (booked groups untouched)
                  ▼
 ┌─────────────────────────┐
-│ Database (Postgres/     │ ──> Atomic 1-per-user & 1-per-device reservations
+│ Database (Postgres/     │ ──> Atomic 1-per-username reservations
 │ SQLite)                 │
 └─────────────────────────┘
         │
@@ -85,7 +85,7 @@ When `groups.json` is generated or updated, seed it into the database:
 npm run reset-db
 ```
 * `server.js` only uses `groups.json` to seed an **empty** database. Once running, the automatic pool refresh owns the available (unbooked) groups and preserves all booked groups.
-* The refresh runs on startup, every `POOL_SYNC_INTERVAL_MS` (default 5 min), and on GitHub `issues` webhooks. It polls open, unassigned issues with the configured label across `repos.json` and regroups them by 4; closed or newly assigned issues drop out automatically.
+* The refresh runs on startup, every `POOL_SYNC_INTERVAL_MS` (default 1 min), and on GitHub `issues` webhooks. It polls open, unassigned issues with the configured label across `repos.json` and regroups them by 4; closed or newly assigned issues drop out automatically.
 * Use `npm run reset-db` only when you want to start a fresh local SQLite batch.
 
 ---
@@ -108,8 +108,8 @@ npm start
 | `DATABASE_URL` | *(unset)* | PostgreSQL connection string (Neon). When set, Postgres is used instead of SQLite |
 | `GITHUB_TOKEN` | *(unset)* | PAT used to read issues, assignees and state. Without it, assignment sync is disabled and pool refresh uses the low unauthenticated rate limit |
 | `GITHUB_WEBHOOK_SECRET` | *(unset)* | Shared secret for `POST /api/webhooks/github` (legacy alias: `/api/admin/gh-webhook`). Without it the webhook returns 503 |
-| `SYNC_INTERVAL_MS` | `1800000` | Assignment/state reconcile period (minimum 60000) |
-| `POOL_SYNC_INTERVAL_MS` | `300000` | Available-pool refresh period (minimum 60000) |
+| `ASSIGNMENT_SYNC_INTERVAL_MS` | `900000` | Assignment/state reconcile period (minimum 60000) |
+| `POOL_SYNC_INTERVAL_MS` | `60000` | Available-pool refresh period (minimum 60000) |
 | `SCHEDULER_REPOS` | from `repos.json` | Optional comma-separated `owner/repo` override |
 | `SCHEDULER_LABEL` | `Stellar Wave` | Optional issue label override |
 | `SCHEDULER_GROUP_SIZE` | `4` | Optional group size override |
@@ -157,7 +157,7 @@ from GitHub and stores it in the `assigned_users` table:
 ### When does it sync?
 
 1. **On startup**, if `GITHUB_TOKEN` is set.
-2. **Every `SYNC_INTERVAL_MS`** (default 30 min) as a reconcile.
+2. **Every `ASSIGNMENT_SYNC_INTERVAL_MS`** (default 15 min) as a reconcile.
 3. **On a GitHub webhook** (recommended): repo → Settings → Webhooks → Add:
    * Payload URL: `https://<your-host>/api/webhooks/github`
    * Content type: `application/json`

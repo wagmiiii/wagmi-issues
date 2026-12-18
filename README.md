@@ -1,11 +1,11 @@
 # Stellar Wave Issue Scheduler
 
-A lightweight, real-time web application for reserving issue groups across GitHub repositories with strict **one reservation per username and device** enforcement.
+A lightweight, real-time web application for reserving issue groups across GitHub repositories with strict **one reservation per username** enforcement.
 
 ## Features
 - **Strict Single-Reservation Policy:**
   - One reservation per **username** (case-insensitive `UNIQUE`).
-  - One reservation per **device** (enforced via persistent client fingerprint).
+  - One reservation per GitHub **username**; the same device can manage bookings for multiple handles.
   - Atomic reservations backed by SQLite (`node:sqlite`).
 - **Real-Time Sync:** Server-Sent Events (SSE) update all open contributor browsers live when any slot is reserved.
 - **Architectural UI:** Minimalist, monochrome, sharp square geometry.

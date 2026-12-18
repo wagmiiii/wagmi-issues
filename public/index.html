@@ -91,10 +91,6 @@
           <span>SYNC: ACTIVE</span>
         </div>
 
-        <div class="hidden sm:block text-[11px] mono text-neutral-500 border border-neutral-800 px-2.5 py-1">
-          DEVICE: <span id="deviceIdShort" class="text-neutral-300">...</span>
-        </div>
-
         <a href="/bookings.html" class="px-3 py-1 text-xs mono uppercase border border-neutral-700 hover:border-white text-neutral-300 hover:text-white transition">
           Scheduled [ <span id="navReservedCount">0</span> ]
         </a>
@@ -117,7 +113,7 @@
             Reserve your Stellar Wave issue group.
           </h2>
           <p class="text-xs sm:text-sm text-neutral-400 leading-relaxed max-w-xl">
-            Each group contains up to 4 verified issues. To maintain fair distribution across contributors, each GitHub username and device is restricted to <span class="text-white font-medium">one reservation</span>.
+            Each group contains up to 4 verified issues. To maintain fair distribution across contributors, each GitHub username is restricted to <span class="text-white font-medium">one reservation</span>. You can manage bookings for multiple handles from the same device.
           </p>
 
           <!-- Username Input Flow -->
@@ -154,12 +150,12 @@
 
           <div class="text-[10px] mono text-neutral-600 border-t border-neutral-900 pt-3 flex items-center justify-between">
             <span>RULE: 1 RESERVATION / HANDLE</span>
-            <span>RULE: 1 / DEVICE</span>
+            <span>MULTIPLE HANDLES SUPPORTED</span>
           </div>
         </div>
       </div>
 
-      <!-- Active Reservation Banner (Shown when user/device has a booking) -->
+      <!-- Active Reservation Banner (Shown when the active handle has a booking) -->
       <div id="myReservationBanner" class="hidden mt-6 p-4 border border-white bg-neutral-900">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div class="space-y-1">
@@ -223,14 +219,6 @@
     let currentUser = localStorage.getItem('scheduler_username') || '';
     let myReservation = null;
 
-    // Device Fingerprint UUID
-    let deviceId = localStorage.getItem('scheduler_device_id');
-    if (!deviceId) {
-      deviceId = 'dev_' + Math.random().toString(36).substring(2, 12) + Date.now().toString(36);
-      localStorage.setItem('scheduler_device_id', deviceId);
-    }
-    document.getElementById('deviceIdShort').textContent = deviceId.substring(0, 10).toUpperCase();
-
     // DOM Elements
     const usernameInput = document.getElementById('usernameInput');
     const userForm = document.getElementById('userForm');
@@ -263,12 +251,8 @@
 
     // Status Checker
     async function checkUserStatus() {
-      if (!deviceId) return;
       try {
-        const query = new URLSearchParams({
-          device_id: deviceId,
-          username: currentUser || ''
-        });
+        const query = new URLSearchParams({ username: currentUser || '' });
         const res = await fetch(`/api/user-status?${query}`);
         const data = await res.json();
 
@@ -464,8 +448,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             group_id: groupId,
-            username: currentUser,
-            device_id: deviceId
+            username: currentUser
           })
         });
 

@@ -14,5 +14,7 @@ services:
         sync: false
       - key: GITHUB_WEBHOOK_SECRET
         sync: false
-      - key: SYNC_INTERVAL_MS
-        value: 1800000
+      - key: ASSIGNMENT_SYNC_INTERVAL_MS
+        value: 900000
+      - key: POOL_SYNC_INTERVAL_MS
+        value: 60000

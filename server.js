@@ -27,7 +27,7 @@ const POOL_REPOS = [...new Set(
       .replace(/\/$/, ''))
     .filter(r => /^[\w.-]+\/[\w.-]+$/.test(r))
 )];
-const POOL_SYNC_INTERVAL_MS = Math.max(60 * 1000, parseInt(process.env.POOL_SYNC_INTERVAL_MS, 10) || 5 * 60 * 1000);
+const POOL_SYNC_INTERVAL_MS = Math.max(60 * 1000, parseInt(process.env.POOL_SYNC_INTERVAL_MS, 10) || 60 * 1000);
 
 // Assigned contributors live in the database (table: assigned_users) and are
 // refreshed automatically from GitHub. The committed JSON file is only a
@@ -73,7 +73,7 @@ if (process.env.DATABASE_URL) {
           id SERIAL PRIMARY KEY,
           group_id TEXT NOT NULL UNIQUE REFERENCES groups(id),
           username TEXT NOT NULL,
-          device_id TEXT NOT NULL UNIQUE,
+          device_id TEXT DEFAULT NULL,
           created_at TEXT NOT NULL
         );
 
@@ -97,6 +97,24 @@ if (process.env.DATABASE_URL) {
           PRIMARY KEY (repo, number)
         );
       `);
+
+      // Older databases restricted one reservation per device. Device IDs are
+      // now optional metadata, so drop any unique/NOT NULL restriction.
+      await pool.query(`
+        DO $$
+        DECLARE con record;
+        BEGIN
+          FOR con IN
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = 'reservations'::regclass
+              AND contype = 'u'
+              AND pg_get_constraintdef(oid) LIKE '%device_id%'
+          LOOP
+            EXECUTE format('ALTER TABLE reservations DROP CONSTRAINT %I', con.conname);
+          END LOOP;
+        END $$;
+      `);
+      await pool.query('ALTER TABLE reservations ALTER COLUMN device_id DROP NOT NULL');
 
       // Databases created before assignees were recorded need the column added.
       await pool.query('ALTER TABLE issue_states ADD COLUMN IF NOT EXISTS assignees TEXT');
@@ -215,24 +233,8 @@ if (process.env.DATABASE_URL) {
       }));
     },
 
-    async getUserStatus(username, deviceId) {
+    async getUserStatus(username) {
       const assigned = await this.getAssignedSet();
-      if (deviceId) {
-        const dev = await pool.query(
-          `SELECT r.*, g.group_name, g.repo, g.issues_json
-           FROM reservations r JOIN groups g ON r.group_id = g.id
-           WHERE r.device_id = $1`,
-          [deviceId]
-        );
-        if (dev.rows.length > 0) {
-          const r = dev.rows[0];
-          return { has_booked: true, reason: 'device_limit', reservation: {
-            group_id: r.group_id, group_name: r.group_name, username: r.username,
-            repo: r.repo, issues: JSON.parse(r.issues_json), created_at: r.created_at,
-            is_assigned: assigned.has(r.username.toLowerCase())
-          }};
-        }
-      }
 
       if (username) {
         const usr = await pool.query(
@@ -258,13 +260,6 @@ if (process.env.DATABASE_URL) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-
-        // Check device
-        const devCheck = await client.query('SELECT * FROM reservations WHERE device_id = $1', [deviceId]);
-        if (devCheck.rows.length > 0) {
-          await client.query('ROLLBACK');
-          return { error: `This device has already reserved group "${devCheck.rows[0].group_id}". 1 booking per device allowed.` };
-        }
 
         // Check user
         const userCheck = await client.query('SELECT * FROM reservations WHERE LOWER(username) = LOWER($1)', [username]);
@@ -393,11 +388,11 @@ if (process.env.DATABASE_URL) {
       device_id TEXT DEFAULT NULL
     );
 
-            CREATE TABLE IF NOT EXISTS reservations (
+        CREATE TABLE IF NOT EXISTS reservations (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           group_id TEXT NOT NULL UNIQUE,
           username TEXT NOT NULL COLLATE NOCASE UNIQUE,
-          device_id TEXT NOT NULL UNIQUE,
+          device_id TEXT DEFAULT NULL,
           created_at TEXT NOT NULL,
           FOREIGN KEY(group_id) REFERENCES groups(id)
         );
@@ -417,6 +412,40 @@ if (process.env.DATABASE_URL) {
           PRIMARY KEY (repo, number)
         );
       `);
+
+  // Remove the old per-device UNIQUE/NOT NULL restriction from existing SQLite
+  // databases. SQLite cannot drop constraints, so rebuild the table once.
+  const reservationSchema = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'reservations'"
+  ).get();
+  if (reservationSchema && /device_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(reservationSchema.sql)) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN;');
+    try {
+      db.exec('ALTER TABLE reservations RENAME TO reservations_old;');
+      db.exec(`
+        CREATE TABLE reservations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          group_id TEXT NOT NULL UNIQUE,
+          username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+          device_id TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(group_id) REFERENCES groups(id)
+        );
+      `);
+      db.exec(`
+        INSERT INTO reservations (id, group_id, username, device_id, created_at)
+        SELECT id, group_id, username, device_id, created_at FROM reservations_old;
+      `);
+      db.exec('DROP TABLE reservations_old;');
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
 
   try {
     db.exec('ALTER TABLE issue_states ADD COLUMN assignees TEXT');
@@ -518,21 +547,8 @@ if (process.env.DATABASE_URL) {
         booked_at: r.booked_at, is_available: r.booked_by === null
       }));
     },
-    async getUserStatus(username, deviceId) {
+    async getUserStatus(username) {
       const assigned = await this.getAssignedSet();
-      if (deviceId) {
-        const dev = db.prepare(`
-          SELECT r.*, g.group_name, g.repo, g.issues_json
-          FROM reservations r JOIN groups g ON r.group_id = g.id WHERE r.device_id = ?
-        `).get(deviceId);
-        if (dev) {
-          return { has_booked: true, reason: 'device_limit', reservation: {
-            group_id: dev.group_id, group_name: dev.group_name, username: dev.username,
-            repo: dev.repo, issues: JSON.parse(dev.issues_json), created_at: dev.created_at,
-            is_assigned: assigned.has(dev.username.toLowerCase())
-          }};
-        }
-      }
       if (username) {
         const usr = db.prepare(`
           SELECT r.*, g.group_name, g.repo, g.issues_json
@@ -549,9 +565,6 @@ if (process.env.DATABASE_URL) {
       return { has_booked: false, reservation: null };
     },
     async book(groupId, username, deviceId, nowIso) {
-      const existingDevice = db.prepare('SELECT * FROM reservations WHERE device_id = ?').get(deviceId);
-      if (existingDevice) return { error: `This device has already reserved "${existingDevice.group_id}". 1 booking allowed.` };
-
       const existingUser = db.prepare('SELECT * FROM reservations WHERE username = ? COLLATE NOCASE').get(username);
       if (existingUser) return { error: `Contributor "${username}" has already reserved "${existingUser.group_id}". 1 booking allowed.` };
 
@@ -671,11 +684,10 @@ app.get('/api/groups', async (req, res) => {
 // GET /api/user-status
 app.get('/api/user-status', async (req, res) => {
   const username = (req.query.username || '').trim();
-  const device_id = (req.query.device_id || '').trim();
-  if (!device_id) return res.status(400).json({ success: false, error: 'device_id is required' });
+  if (username.length > 40) return res.status(400).json({ success: false, error: 'Invalid username.' });
 
   try {
-    const status = await dbAdapter.getUserStatus(username, device_id);
+    const status = await dbAdapter.getUserStatus(username);
     res.json(status);
   } catch (err) {
     console.error('userStatus error:', err);
@@ -692,8 +704,8 @@ app.post('/api/book', async (req, res) => {
   if (!cleanUser || cleanUser.length < 2 || cleanUser.length > 40 || !/^[a-zA-Z0-9_\-]+$/.test(cleanUser)) {
     return res.status(400).json({ success: false, error: 'Valid username (letters, numbers, _, -) required.' });
   }
-  if (!cleanDevice || cleanDevice.length < 10 || cleanDevice.length > 120) {
-    return res.status(400).json({ success: false, error: 'Valid device identifier required.' });
+  if (cleanDevice.length > 120) {
+    return res.status(400).json({ success: false, error: 'Invalid device identifier.' });
   }
   if (!cleanGroup || cleanGroup.length > 160) {
     return res.status(400).json({ success: false, error: 'Group ID is required.' });
@@ -702,7 +714,7 @@ app.post('/api/book', async (req, res) => {
   const nowIso = new Date().toISOString();
 
   try {
-    const result = await dbAdapter.book(cleanGroup, cleanUser, cleanDevice, nowIso);
+    const result = await dbAdapter.book(cleanGroup, cleanUser, cleanDevice || null, nowIso);
     if (result.notFound) {
       return res.status(404).json({ success: false, error: 'Group not found.' });
     }
@@ -770,7 +782,7 @@ app.get('/api/schedule', async (req, res) => {
 // never deleted: closing is the outcome we want, and a group's record must not
 // vanish once the work is finished.
 const GH_API_BASE = process.env.GITHUB_API_BASE || 'https://api.github.com';
-const SYNC_INTERVAL_MS = Math.max(60 * 1000, parseInt(process.env.SYNC_INTERVAL_MS, 10) || 30 * 60 * 1000);
+const SYNC_INTERVAL_MS = Math.max(60 * 1000, parseInt(process.env.ASSIGNMENT_SYNC_INTERVAL_MS, 10) || 15 * 60 * 1000);
 
 function issueStateKey(repo, number) {
   return `${String(repo).toLowerCase()}#${number}`;
