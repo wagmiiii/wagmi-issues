@@ -50,7 +50,10 @@ if (process.env.DATABASE_URL) {
   const { Pool } = require('pg');
   const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false }
+    ssl: { rejectUnauthorized: false },
+    connectionTimeoutMillis: 10000,
+    idleTimeoutMillis: 30000,
+    max: 5
   });
 
   dbAdapter = {
@@ -694,26 +697,65 @@ if (process.env.DATABASE_URL) {
 }
 
 // App middlewares & routes
+app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'");
   next();
 });
 app.use(express.json({ limit: '10kb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use(express.static(path.join(__dirname, 'public')));
 
+// Simple in-memory per-IP booking throttle. This does not replace GitHub
+// identity verification, but blocks trivial scripted reservation spam.
+const bookingAttempts = new Map();
+const BOOKING_WINDOW_MS = 60_000;
+const BOOKING_MAX_PER_WINDOW = 30;
+function bookingRateLimit(req, res, next) {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  let entry = bookingAttempts.get(ip);
+  if (!entry || now - entry.start >= BOOKING_WINDOW_MS) {
+    entry = { start: now, count: 0 };
+    bookingAttempts.set(ip, entry);
+  }
+  entry.count += 1;
+  if (entry.count > BOOKING_MAX_PER_WINDOW) {
+    res.setHeader('Retry-After', String(Math.ceil((BOOKING_WINDOW_MS - (now - entry.start)) / 1000)));
+    return res.status(429).json({ success: false, error: 'Too many booking attempts. Please try again later.' });
+  }
+  if (bookingAttempts.size > 10000) {
+    for (const [key, value] of bookingAttempts) {
+      if (now - value.start >= BOOKING_WINDOW_MS) bookingAttempts.delete(key);
+    }
+  }
+  next();
+}
+
 // SSE
 const sseClients = new Set();
+const MAX_SSE_CLIENTS = 500;
 function broadcastEvent(eventType, data) {
   const payload = `event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const client of sseClients) {
-    try { client.write(payload); } catch (e) { sseClients.delete(client); }
+    try {
+      if (!client.write(payload)) {
+        client.end();
+        sseClients.delete(client);
+      }
+    } catch (e) { sseClients.delete(client); }
   }
 }
 
 app.get('/api/events', (req, res) => {
+  if (sseClients.size >= MAX_SSE_CLIENTS) {
+    return res.status(503).json({ success: false, error: 'Too many live connections. Please try again shortly.' });
+  }
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
@@ -721,8 +763,13 @@ app.get('/api/events', (req, res) => {
   });
   res.write(': connected\n\n');
   sseClients.add(res);
-  const hb = setInterval(() => res.write(': heartbeat\n\n'), 20000);
-  req.on('close', () => { clearInterval(hb); sseClients.delete(res); });
+  const cleanup = () => { clearInterval(hb); sseClients.delete(res); };
+  const hb = setInterval(() => {
+    if (!sseClients.has(res)) return;
+    try { res.write(': heartbeat\n\n'); } catch (e) { cleanup(); }
+  }, 20000);
+  req.on('close', cleanup);
+  res.on('error', cleanup);
 });
 
 // GET /api/groups
@@ -732,13 +779,13 @@ app.get('/api/groups', async (req, res) => {
     res.json({ success: true, groups });
   } catch (err) {
     console.error('getGroups error:', err);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, error: 'Unable to load groups.' });
   }
 });
 
 // GET /api/user-status
 app.get('/api/user-status', async (req, res) => {
-  const username = (req.query.username || '').trim();
+  const username = typeof req.query.username === 'string' ? req.query.username.trim() : '';
   if (username.length > 40) return res.status(400).json({ success: false, error: 'Invalid username.' });
 
   try {
@@ -746,15 +793,16 @@ app.get('/api/user-status', async (req, res) => {
     res.json(status);
   } catch (err) {
     console.error('userStatus error:', err);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, error: 'Unable to load user status.' });
   }
 });
 
 // POST /api/book
-app.post('/api/book', async (req, res) => {
-  const cleanUser = (req.body.username || '').trim();
-  const cleanDevice = (req.body.device_id || '').trim();
-  const cleanGroup = (req.body.group_id || '').trim();
+app.post('/api/book', bookingRateLimit, async (req, res) => {
+  const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+  const cleanUser = typeof body.username === 'string' ? body.username.trim() : '';
+  const cleanDevice = typeof body.device_id === 'string' ? body.device_id.trim() : '';
+  const cleanGroup = typeof body.group_id === 'string' ? body.group_id.trim() : '';
 
   if (!cleanUser || cleanUser.length < 2 || cleanUser.length > 40 || !/^[a-zA-Z0-9_\-]+$/.test(cleanUser)) {
     return res.status(400).json({ success: false, error: 'Valid username (letters, numbers, _, -) required.' });
@@ -762,7 +810,7 @@ app.post('/api/book', async (req, res) => {
   if (cleanDevice.length > 120) {
     return res.status(400).json({ success: false, error: 'Invalid device identifier.' });
   }
-  if (!cleanGroup || cleanGroup.length > 160) {
+  if (!cleanGroup || cleanGroup.length > 160 || !/^[a-zA-Z0-9._-]+$/.test(cleanGroup)) {
     return res.status(400).json({ success: false, error: 'Group ID is required.' });
   }
 
@@ -801,7 +849,7 @@ app.post('/api/book', async (req, res) => {
     });
   } catch (err) {
     console.error('Booking error:', err);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, error: 'Unable to complete reservation.' });
   }
 });
 
@@ -824,7 +872,7 @@ app.get('/api/schedule', async (req, res) => {
     });
   } catch (err) {
     console.error('schedule error:', err);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, error: 'Unable to load schedule.' });
   }
 });
 
@@ -1219,9 +1267,32 @@ app.post('/api/webhooks/github', handleGitHubWebhook);
 // Legacy path retained so an existing GitHub webhook keeps working.
 app.post('/api/admin/gh-webhook', handleGitHubWebhook);
 
+app.use((err, req, res, next) => {
+  console.error('Request error:', err);
+  if (res.headersSent) return next(err);
+  const badJson = err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400));
+  res.status(badJson ? 400 : 500).json({
+    success: false,
+    error: badJson ? 'Invalid JSON body.' : 'Internal server error.'
+  });
+});
+
 // Start server
+async function initWithRetry(attempts = 5) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await dbAdapter.init();
+      return;
+    } catch (err) {
+      console.error(`[DB] Initialization attempt ${attempt} failed:`, err);
+      if (attempt >= attempts) throw err;
+      await new Promise(resolve => setTimeout(resolve, Math.min(10000, attempt * 2000)));
+    }
+  }
+}
+
 (async () => {
-  await dbAdapter.init();
+  await initWithRetry();
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Issue Scheduler Server running on http://localhost:${PORT} [${dbAdapter.type.toUpperCase()}]`);
   });
@@ -1242,4 +1313,7 @@ app.post('/api/admin/gh-webhook', handleGitHubWebhook);
   const poolReconcile = setInterval(() => { runPoolRefresh('interval').catch(() => {}); }, POOL_SYNC_INTERVAL_MS);
   poolReconcile.unref();
   console.log(`[POOL] Refreshing available groups from GitHub every ${Math.round(POOL_SYNC_INTERVAL_MS / 60000)} min`);
-})();
+})().catch(err => {
+  console.error('Fatal startup error:', err);
+  process.exit(1);
+});

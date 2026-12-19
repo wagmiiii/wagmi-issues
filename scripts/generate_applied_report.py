@@ -1,12 +1,15 @@
 import json, re
+from pathlib import Path
 
-with open("/home/dell/posture-sec/scheduler-app/backups/live_reservations_84_full.json") as f:
+BACKUPS = str(Path(__file__).resolve().parent.parent / "backups")
+
+with open(f"{BACKUPS}/live_reservations_84_full.json") as f:
     reservations = json.load(f)["reservations"]
 
-with open("/home/dell/posture-sec/scheduler-app/backups/comments_guage.json") as f:
+with open(f"{BACKUPS}/comments_guage.json") as f:
     guage_comments = json.load(f)
 
-with open("/home/dell/posture-sec/scheduler-app/backups/comments_accensa.json") as f:
+with open(f"{BACKUPS}/comments_accensa.json") as f:
     accensa_comments = json.load(f)
 
 comments_map = {}
@@ -104,10 +107,10 @@ for a in applied:
         comment_link
     ])
 
-with open("/home/dell/posture-sec/scheduler-app/backups/applied_contributors_full.csv", "w") as f:
+with open(f"{BACKUPS}/applied_contributors_full.csv", "w") as f:
     f.write("\n".join([",".join(r) for r in rows]))
 
-with open("/home/dell/posture-sec/scheduler-app/backups/applied_contributors_full.json", "w") as f:
+with open(f"{BACKUPS}/applied_contributors_full.json", "w") as f:
     json.dump({
         "total_reservations": len(reservations),
         "applied_count": len(applied),

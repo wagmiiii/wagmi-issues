@@ -307,7 +307,7 @@
             </div>
             <div class="flex flex-wrap gap-1.5">
               ${(r.issues || []).map(iss => `
-                <a href="${escapeHtml(iss.url)}" target="_blank" rel="noopener noreferrer" class="px-2 py-1 bg-black border border-neutral-700 hover:border-white text-white text-xs mono transition">
+                <a href="${escapeHtml(safeUrl(iss.url))}" target="_blank" rel="noopener noreferrer" class="px-2 py-1 bg-black border border-neutral-700 hover:border-white text-white text-xs mono transition">
                   #${escapeHtml(iss.number)} ↗
                 </a>
               `).join('')}
@@ -395,8 +395,8 @@
 
       groupsGrid.innerHTML = filtered.map(g => {
         const issuesHtml = g.issues.map(iss => `
-          <a href="${iss.url}" target="_blank" rel="noopener noreferrer" class="px-2 py-1 bg-black border border-neutral-800 hover:border-white text-neutral-300 hover:text-white text-xs mono transition">
-            #${iss.number}
+          <a href="${escapeHtml(safeUrl(iss.url))}" target="_blank" rel="noopener noreferrer" class="px-2 py-1 bg-black border border-neutral-800 hover:border-white text-neutral-300 hover:text-white text-xs mono transition">
+            #${escapeHtml(iss.number)}
           </a>
         `).join('');
 
@@ -409,7 +409,8 @@
         } else {
           actionBtn = `
             <button 
-              onclick="bookGroup('${g.id}')" 
+              type="button"
+              data-book-group="${escapeHtml(g.id)}" 
               class="w-full py-2 btn-solid text-xs font-bold mono uppercase tracking-wider transition flex items-center justify-center gap-2"
             >
               <span>RESERVE GROUP</span>
@@ -525,6 +526,12 @@
       };
     }
 
+    // Booking button delegation
+    groupsGrid.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-book-group]');
+      if (btn) bookGroup(btn.getAttribute('data-book-group'));
+    });
+
     // Filter Listeners
     repoFilters.addEventListener('click', (e) => {
       const tab = e.target.closest('.filter-tab');
@@ -538,6 +545,15 @@
       searchQuery = e.target.value.trim();
       renderGroups();
     });
+
+    function safeUrl(url) {
+      try {
+        const parsed = new URL(String(url || ''), window.location.origin);
+        return parsed.protocol === 'https:' && parsed.hostname === 'github.com' ? parsed.href : '#';
+      } catch (e) {
+        return '#';
+      }
+    }
 
     function escapeHtml(str) {
       return String(str || '').replace(/[&<>"']/g, m => ({

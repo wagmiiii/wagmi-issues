@@ -1,12 +1,15 @@
 import json, re
+from pathlib import Path
 
-with open("/home/dell/posture-sec/scheduler-app/backups/live_reservations_84_full.json") as f:
+BACKUPS = str(Path(__file__).resolve().parent.parent / "backups")
+
+with open(f"{BACKUPS}/live_reservations_84_full.json") as f:
     reservations = json.load(f)["reservations"]
 
-with open("/home/dell/posture-sec/scheduler-app/backups/comments_guage_latest.json") as f:
+with open(f"{BACKUPS}/comments_guage_latest.json") as f:
     guage_comments = json.load(f)
 
-with open("/home/dell/posture-sec/scheduler-app/backups/comments_accensa_latest.json") as f:
+with open(f"{BACKUPS}/comments_accensa_latest.json") as f:
     accensa_comments = json.load(f)
 
 comments_map = {}
@@ -82,7 +85,7 @@ print(f"Total reservations: {len(reservations)}")
 print(f"Applied: {len(applied)}")
 print(f"Not applied: {len(not_applied)}")
 
-with open("/home/dell/posture-sec/scheduler-app/backups/latest_applied_report.json", "w") as f:
+with open(f"{BACKUPS}/latest_applied_report.json", "w") as f:
     json.dump({
         "total": len(reservations),
         "applied_count": len(applied),

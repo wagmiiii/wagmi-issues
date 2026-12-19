@@ -1,3 +1,23 @@
 node_modules
 .DS_Store
 *.log
+
+# Local secrets and environment
+.env
+.env.*
+!.env.example
+
+# Local user/comment exports and review artifacts
+backups/
+.review/
+
+# Local SQLite data
+scheduler.db
+scheduler.db-*
+*.db
+*.db-wal
+*.db-shm
+
+# Python bytecode
+__pycache__/
+*.pyc

@@ -3,6 +3,12 @@ const { DatabaseSync } = require('node:sqlite');
 const fs = require('fs');
 const path = require('path');
 
+if (!process.argv.includes('--apply')) {
+  console.error('This is a one-off destructive migration that deletes reservation rows and reassigns groups.');
+  console.error('Re-run with --apply to confirm.');
+  process.exit(1);
+}
+
 const NEON_URL = process.env.DATABASE_URL;
 const groupsJsonPath = path.join(__dirname, '..', 'groups.json');
 const sqliteDbPath = path.join(__dirname, '..', 'scheduler.db');

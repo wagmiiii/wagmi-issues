@@ -2,7 +2,10 @@
   "name": "scheduler-app",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "start": "node server.js",
     "sync-issues": "python3 scripts/sync_issues.py",
