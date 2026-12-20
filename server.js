@@ -67,6 +67,7 @@ if (process.env.DATABASE_URL) {
           repo_short TEXT NOT NULL,
           issues_json TEXT NOT NULL,
           count INTEGER NOT NULL,
+          locked BOOLEAN NOT NULL DEFAULT FALSE,
           booked_by TEXT DEFAULT NULL,
           booked_at TEXT DEFAULT NULL,
           device_id TEXT DEFAULT NULL
@@ -98,6 +99,8 @@ if (process.env.DATABASE_URL) {
           PRIMARY KEY (repo, number)
         );
       `);
+
+      await pool.query('ALTER TABLE groups ADD COLUMN IF NOT EXISTS locked BOOLEAN NOT NULL DEFAULT FALSE');
 
       // Older databases restricted one reservation per device. Device IDs are
       // now optional metadata, so drop any unique/NOT NULL restriction.
@@ -223,7 +226,7 @@ if (process.env.DATABASE_URL) {
 
     async getGroups() {
       const res = await pool.query(`
-        SELECT id, group_name, repo, repo_short, issues_json, count, booked_by, booked_at
+        SELECT id, group_name, repo, repo_short, issues_json, count, locked, booked_by, booked_at
         FROM groups
         ORDER BY repo_short ASC, id ASC
       `);
@@ -234,6 +237,7 @@ if (process.env.DATABASE_URL) {
         repo_short: r.repo_short,
         issues: JSON.parse(r.issues_json),
         count: r.count,
+        locked: !!r.locked,
         booked_by: r.booked_by,
         booked_at: r.booked_at,
         is_available: r.booked_by === null
@@ -292,6 +296,10 @@ if (process.env.DATABASE_URL) {
           await client.query('ROLLBACK');
           return { error: `Group already claimed by @${grpCheck.rows[0].booked_by}. Choose another group.` };
         }
+        if (grpCheck.rows[0].locked) {
+          await client.query('ROLLBACK');
+          return { error: 'Bookings for this group are locked.' };
+        }
 
         const org = orgOfRepo(grpCheck.rows[0].repo);
         const orgCheck = await client.query(
@@ -324,6 +332,52 @@ if (process.env.DATABASE_URL) {
           org,
           issues: JSON.parse(grpCheck.rows[0].issues_json)
         };
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+
+    async releaseBookings(items) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const released = [];
+        for (const item of items) {
+          const groupId = String(item.group_id || '');
+          const username = String(item.username || '');
+          const grp = await client.query('SELECT id FROM groups WHERE id = $1 FOR UPDATE', [groupId]);
+          if (!grp.rows.length) {
+            const err = new Error(`Group not found: ${groupId}`);
+            err.status = 404;
+            throw err;
+          }
+          const resv = await client.query(
+            `DELETE FROM reservations
+             WHERE group_id = $1 AND LOWER(username) = LOWER($2)
+             RETURNING id, username`,
+            [groupId, username]
+          );
+          if (!resv.rows.length) {
+            const err = new Error(`No matching reservation for @${username} on ${groupId}`);
+            err.status = 409;
+            throw err;
+          }
+          if (item.remove_group) {
+            await client.query('DELETE FROM groups WHERE id = $1', [groupId]);
+            released.push({ group_id: groupId, username: resv.rows[0].username, removed: true, locked: false });
+          } else {
+            await client.query(
+              'UPDATE groups SET booked_by = NULL, booked_at = NULL, device_id = NULL, locked = $2 WHERE id = $1',
+              [groupId, !!item.locked]
+            );
+            released.push({ group_id: groupId, username: resv.rows[0].username, removed: false, locked: !!item.locked });
+          }
+        }
+        await client.query('COMMIT');
+        return released;
       } catch (err) {
         await client.query('ROLLBACK');
         throw err;
@@ -365,7 +419,7 @@ if (process.env.DATABASE_URL) {
       try {
         await client.query('BEGIN');
         const booked = (await client.query(
-          'SELECT id, repo, issues_json FROM groups WHERE booked_by IS NOT NULL'
+          'SELECT id, repo, issues_json FROM groups WHERE booked_by IS NOT NULL OR locked = TRUE'
         )).rows;
         const bookedIds = new Set(booked.map(b => b.id));
         const bookedIssueKeys = new Set();
@@ -375,7 +429,7 @@ if (process.env.DATABASE_URL) {
           for (const issue of list) bookedIssueKeys.add(issueStateKey(b.repo, issue.number));
         }
 
-        await client.query('DELETE FROM groups WHERE booked_by IS NULL');
+        await client.query('DELETE FROM groups WHERE booked_by IS NULL AND locked = FALSE');
         for (const g of newGroups) {
           if (bookedIds.has(g.id)) continue;
           if ((g.issues || []).some(i => bookedIssueKeys.has(issueStateKey(g.repo, i.number)))) continue;
@@ -412,6 +466,7 @@ if (process.env.DATABASE_URL) {
       repo_short TEXT NOT NULL,
       issues_json TEXT NOT NULL,
       count INTEGER NOT NULL,
+      locked INTEGER NOT NULL DEFAULT 0,
       booked_by TEXT DEFAULT NULL,
       booked_at TEXT DEFAULT NULL,
       device_id TEXT DEFAULT NULL
@@ -485,6 +540,10 @@ if (process.env.DATABASE_URL) {
     db.exec('ALTER TABLE issue_states ADD COLUMN assignees TEXT');
   } catch (e) {
     // Column already exists.
+  }
+  const groupColumns = db.prepare('PRAGMA table_info(groups)').all();
+  if (!groupColumns.some(c => c.name === 'locked')) {
+    db.exec('ALTER TABLE groups ADD COLUMN locked INTEGER NOT NULL DEFAULT 0');
   }
 
   // Only seed groups.json into an empty database. Once the scheduler is
@@ -572,12 +631,12 @@ if (process.env.DATABASE_URL) {
     },
     async getGroups() {
       const rows = db.prepare(`
-        SELECT id, group_name, repo, repo_short, issues_json, count, booked_by, booked_at
+        SELECT id, group_name, repo, repo_short, issues_json, count, locked, booked_by, booked_at
         FROM groups ORDER BY repo_short ASC, id ASC
       `).all();
       return rows.map(r => ({
         id: r.id, group_name: r.group_name, repo: r.repo, repo_short: r.repo_short,
-        issues: JSON.parse(r.issues_json), count: r.count, booked_by: r.booked_by,
+        issues: JSON.parse(r.issues_json), count: r.count, locked: !!r.locked, booked_by: r.booked_by,
         booked_at: r.booked_at, is_available: r.booked_by === null
       }));
     },
@@ -619,6 +678,10 @@ if (process.env.DATABASE_URL) {
           db.exec('ROLLBACK;');
           return { error: `Group already claimed by @${targetGroup.booked_by}. Choose another group.` };
         }
+        if (targetGroup.locked) {
+          db.exec('ROLLBACK;');
+          return { error: 'Bookings for this group are locked.' };
+        }
 
         const org = orgOfRepo(targetGroup.repo);
         const userRows = db.prepare(`
@@ -638,6 +701,45 @@ if (process.env.DATABASE_URL) {
         return {
           group_name: targetGroup.group_name, repo: targetGroup.repo, org, issues: JSON.parse(targetGroup.issues_json)
         };
+      } catch (e) {
+        db.exec('ROLLBACK;');
+        throw e;
+      }
+    },
+    async releaseBookings(items) {
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        const released = [];
+        for (const item of items) {
+          const groupId = String(item.group_id || '');
+          const username = String(item.username || '');
+          const grp = db.prepare('SELECT id FROM groups WHERE id = ?').get(groupId);
+          if (!grp) {
+            const err = new Error(`Group not found: ${groupId}`);
+            err.status = 404;
+            throw err;
+          }
+          const resv = db.prepare(
+            'SELECT id, username FROM reservations WHERE group_id = ? AND username = ? COLLATE NOCASE'
+          ).get(groupId, username);
+          if (!resv) {
+            const err = new Error(`No matching reservation for @${username} on ${groupId}`);
+            err.status = 409;
+            throw err;
+          }
+          db.prepare('DELETE FROM reservations WHERE id = ?').run(resv.id);
+          if (item.remove_group) {
+            db.prepare('DELETE FROM groups WHERE id = ?').run(groupId);
+            released.push({ group_id: groupId, username: resv.username, removed: true, locked: false });
+          } else {
+            db.prepare(
+              'UPDATE groups SET booked_by = NULL, booked_at = NULL, device_id = NULL, locked = ? WHERE id = ?'
+            ).run(item.locked ? 1 : 0, groupId);
+            released.push({ group_id: groupId, username: resv.username, removed: false, locked: !!item.locked });
+          }
+        }
+        db.exec('COMMIT;');
+        return released;
       } catch (e) {
         db.exec('ROLLBACK;');
         throw e;
@@ -668,7 +770,7 @@ if (process.env.DATABASE_URL) {
     async replaceAvailableGroups(newGroups) {
       db.exec('BEGIN IMMEDIATE;');
       try {
-        const booked = db.prepare('SELECT id, repo, issues_json FROM groups WHERE booked_by IS NOT NULL').all();
+        const booked = db.prepare('SELECT id, repo, issues_json FROM groups WHERE booked_by IS NOT NULL OR locked = 1').all();
         const bookedIds = new Set(booked.map(b => b.id));
         const bookedIssueKeys = new Set();
         for (const b of booked) {
@@ -677,7 +779,7 @@ if (process.env.DATABASE_URL) {
           for (const issue of list) bookedIssueKeys.add(issueStateKey(b.repo, issue.number));
         }
 
-        db.prepare('DELETE FROM groups WHERE booked_by IS NULL').run();
+        db.prepare('DELETE FROM groups WHERE booked_by IS NULL AND locked = 0').run();
         const ins = db.prepare(`
           INSERT INTO groups (id, group_name, repo, repo_short, issues_json, count)
           VALUES (?, ?, ?, ?, ?, ?)
@@ -876,6 +978,69 @@ app.get('/api/schedule', async (req, res) => {
   }
 });
 
+// --- Admin booking release --------------------------------------------------
+const ADMIN_GITHUB_USERS = new Set(
+  (process.env.SCHEDULER_ADMIN_USERS || 'wagmiiii,bolabeatz')
+    .split(',').map(u => u.trim().toLowerCase()).filter(Boolean)
+);
+
+async function isSchedulerAdmin(req) {
+  const match = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
+  if (!match) return false;
+  try {
+    const base = process.env.GITHUB_API_BASE || 'https://api.github.com';
+    const response = await fetch(`${base}/user`, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'wagmi-issues-scheduler',
+        Authorization: `Bearer ${match[1]}`
+      }
+    });
+    if (!response.ok) return false;
+    const user = await response.json();
+    return ADMIN_GITHUB_USERS.has(String(user.login || '').toLowerCase());
+  } catch (err) {
+    return false;
+  }
+}
+
+app.post('/api/admin/bookings/release', async (req, res) => {
+  if (!(await isSchedulerAdmin(req))) {
+    return res.status(401).json({ success: false, error: 'Admin authentication required.' });
+  }
+  const items = req.body && Array.isArray(req.body.items) ? req.body.items : [];
+  if (!items.length || items.length > 100) {
+    return res.status(400).json({ success: false, error: 'Between 1 and 100 booking items are required.' });
+  }
+  for (const item of items) {
+    const groupId = item && typeof item.group_id === 'string' ? item.group_id.trim() : '';
+    const username = item && typeof item.username === 'string' ? item.username.trim() : '';
+    if (!groupId || groupId.length > 160 || !/^[a-zA-Z0-9._-]+$/.test(groupId)) {
+      return res.status(400).json({ success: false, error: 'Invalid group_id.' });
+    }
+    if (!username || username.length < 2 || username.length > 40 || !/^[a-zA-Z0-9_\-]+$/.test(username)) {
+      return res.status(400).json({ success: false, error: 'Invalid username.' });
+    }
+  }
+  try {
+    const released = await dbAdapter.releaseBookings(items.map(item => ({
+      group_id: item.group_id.trim(),
+      username: item.username.trim(),
+      locked: !!item.locked,
+      remove_group: !!item.remove_group
+    })));
+    console.log(`[ADMIN] released ${released.length} booking(s)`);
+    broadcastEvent('pool_updated', { refreshed_at: new Date().toISOString() });
+    res.json({ success: true, released });
+  } catch (err) {
+    console.error('Admin release error:', err);
+    res.status(err.status || 500).json({
+      success: false,
+      error: err.status ? err.message : 'Unable to release bookings.'
+    });
+  }
+});
+
 // --- GitHub assignment sync -------------------------------------------------
 // A booking counts as assigned when the booked contributor is themselves among
 // the assignees of at least one of their issues. Issue ownership by some
@@ -1027,7 +1192,7 @@ async function refreshPoolFromGitHub() {
     throw new Error('No repositories configured (repos.json / SCHEDULER_REPOS)');
   }
   const current = await dbAdapter.getGroups();
-  const bookedGroups = current.filter(g => g.booked_by);
+  const bookedGroups = current.filter(g => g.booked_by || g.locked);
   const usedIds = new Set(bookedGroups.map(g => g.id));
   const bookedIssueKeys = new Set();
   for (const g of bookedGroups) {
@@ -1037,7 +1202,7 @@ async function refreshPoolFromGitHub() {
   }
 
   const existingAvailableByRepo = new Map();
-  for (const g of current.filter(g => !g.booked_by)) {
+  for (const g of current.filter(g => !g.booked_by && !g.locked)) {
     const key = String(g.repo).toLowerCase();
     if (!existingAvailableByRepo.has(key)) existingAvailableByRepo.set(key, []);
     existingAvailableByRepo.get(key).push(g);
@@ -1084,16 +1249,17 @@ async function refreshPoolFromGitHub() {
   await dbAdapter.replaceAvailableGroups(nextGroups);
 
   const refreshedAt = new Date().toISOString();
+  const groupsAvailable = nextGroups.length + current.filter(g => g.locked && !g.booked_by).length;
   broadcastEvent('pool_updated', {
     refreshed_at: refreshedAt,
-    groups_available: nextGroups.length
+    groups_available: groupsAvailable
   });
 
   return {
     repos_checked: refreshed.size,
     repos_failed: errors.length,
     unassigned_issues: unassignedIssues,
-    groups_available: nextGroups.length,
+    groups_available: groupsAvailable,
     refreshed_at: refreshedAt,
     errors
   };

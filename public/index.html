@@ -402,7 +402,9 @@
 
         let actionBtn = '';
         const org = orgKey(g.repo);
-        if (!currentUser) {
+        if (g.locked) {
+          actionBtn = `<button disabled class="w-full py-2 bg-neutral-950 border border-neutral-900 text-neutral-600 text-xs mono uppercase cursor-not-allowed">BOOKING LOCKED</button>`;
+        } else if (!currentUser) {
           actionBtn = `<button onclick="usernameInput.focus()" class="w-full py-2 border border-neutral-800 hover:border-white text-neutral-300 text-xs mono uppercase transition">ENTER HANDLE TO BOOK</button>`;
         } else if (reservedOrgSet().has(org)) {
           actionBtn = `<button disabled class="w-full py-2 bg-neutral-950 border border-neutral-900 text-neutral-600 text-xs mono uppercase cursor-not-allowed">ORG ALREADY RESERVED</button>`;
@@ -427,7 +429,7 @@
                   <div class="text-[10px] mono uppercase tracking-wider text-neutral-500">${escapeHtml(g.repo)}</div>
                   <h3 class="text-sm font-bold text-white mono uppercase mt-0.5">${escapeHtml(g.group_name)}</h3>
                 </div>
-                <span class="px-2 py-0.5 text-[10px] mono uppercase border border-neutral-700 text-neutral-300">OPEN</span>
+                <span class="px-2 py-0.5 text-[10px] mono uppercase border border-neutral-700 text-neutral-300">${g.locked ? 'LOCKED' : 'OPEN'}</span>
               </div>
 
               <div class="flex flex-wrap gap-1.5 pt-1">
@@ -450,6 +452,10 @@
         return;
       }
       const target = groups.find(g => g.id === groupId);
+      if (target && target.locked) {
+        showToast('BOOKING LOCKED', 'Bookings for this group are locked.');
+        return;
+      }
       if (target && reservedOrgSet().has(orgKey(target.repo))) {
         showToast('ORG ALREADY RESERVED', `@${currentUser} already has a reservation in ${orgKey(target.repo)}.`);
         return;
